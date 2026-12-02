@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from core.monitor import AnomalyEvent, KoibMonitor, format_timecode
+from core.monitor import (
+    ActivityLogEntry,
+    AnomalyEvent,
+    KoibMonitor,
+    format_log_time,
+    format_timecode,
+)
 
 
 @dataclass
@@ -38,6 +44,7 @@ class DualKoibCoordinator:
 
     config: DualKoibConfig = field(default_factory=DualKoibConfig)
     events: list[AnomalyEvent] = field(default_factory=list)
+    activity_log: list[ActivityLogEntry] = field(default_factory=list)
     _both_occluded_event: AnomalyEvent | None = None
     _both_occluded_start_ts: float | None = None
     _imbalance_event: AnomalyEvent | None = None
@@ -50,6 +57,20 @@ class DualKoibCoordinator:
         return bool(active_dwells) or bool(
             monitor.last_baseline_result is not None
             and monitor.last_baseline_result.is_occupied
+        )
+
+    def _log_cross_anomaly(
+        self, timestamp_sec: float, use_wall_clock: bool, ev: AnomalyEvent
+    ) -> None:
+        t_lbl = format_log_time(timestamp_sec, use_wall_clock=use_wall_clock)
+        self.activity_log.append(
+            ActivityLogEntry(
+                timestamp_sec=float(timestamp_sec),
+                time_label=t_lbl,
+                camera_name="СВЯЗКА КОИБ-1+2",
+                message=f"АНОМАЛИЯ — {t_lbl} связка камер: {ev.anomaly_type} ({ev.details})",
+                is_anomaly=True,
+            )
         )
 
     def evaluate(
@@ -66,6 +87,7 @@ class DualKoibCoordinator:
         occ1 = self._is_occupied(monitor1, active_dwells1)
         occ2 = self._is_occupied(monitor2, active_dwells2)
         both_occluded = monitor1.is_currently_occluded and monitor2.is_currently_occluded
+        use_wall_clock = monitor1.config.use_wall_clock_for_log
 
         # Synchronous occlusion across both cameras (critical in any link mode)
         if both_occluded:
@@ -84,6 +106,7 @@ class DualKoibCoordinator:
                 )
                 self.events.append(ev)
                 self._both_occluded_event = ev
+                self._log_cross_anomaly(timestamp_sec, use_wall_clock, ev)
             else:
                 self._both_occluded_event.duration_sec = round(dur, 1)
         else:
@@ -115,6 +138,7 @@ class DualKoibCoordinator:
                         )
                         self.events.append(ev)
                         self._mismatch_event = ev
+                        self._log_cross_anomaly(timestamp_sec, use_wall_clock, ev)
                     else:
                         self._mismatch_event.duration_sec = round(mismatch_dur, 1)
                         self._mismatch_event.details = details
@@ -145,6 +169,7 @@ class DualKoibCoordinator:
                     )
                     self.events.append(ev)
                     self._count_diff_event = ev
+                    self._log_cross_anomaly(timestamp_sec, use_wall_clock, ev)
                 else:
                     self._count_diff_event.details = details
 
@@ -197,6 +222,7 @@ class DualKoibCoordinator:
                     )
                     self.events.append(ev)
                     self._imbalance_event = ev
+                    self._log_cross_anomaly(timestamp_sec, use_wall_clock, ev)
                 else:
                     self._imbalance_event.details = details
 
@@ -230,3 +256,10 @@ class DualKoibCoordinator:
         """Merge events from both monitors and cross-camera checks sorted by time."""
         all_events = [*monitor1.events, *monitor2.events, *self.events]
         return sorted(all_events, key=lambda ev: ev.timestamp_sec)
+
+    def merged_activity_log(
+        self, monitor1: KoibMonitor, monitor2: KoibMonitor
+    ) -> list[ActivityLogEntry]:
+        """Merge human-readable activity logs from both monitors sorted chronologically."""
+        all_entries = [*monitor1.activity_log, *monitor2.activity_log, *self.activity_log]
+        return sorted(all_entries, key=lambda entry: entry.timestamp_sec)

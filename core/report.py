@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from core.monitor import AnomalyEvent, ReconciliationResult
+from core.monitor import ActivityLogEntry, AnomalyEvent, ReconciliationResult
 
 REPORT_COLUMNS = [
     "Таймкод",
@@ -17,6 +17,13 @@ REPORT_COLUMNS = [
     "Длительность (с)",
     "Описание",
 ]
+
+
+def format_activity_log_text(entries: list[ActivityLogEntry]) -> str:
+    """Format chronological booth activity log entries as plain multi-line text."""
+    if not entries:
+        return "События входа/выхода пока не зафиксированы."
+    return "\n".join(entry.message for entry in entries)
 
 
 def build_full_events(
@@ -107,6 +114,7 @@ def generate_txt_report(
     summary: dict,
     events: list[AnomalyEvent],
     reconciliation: ReconciliationResult,
+    activity_log: list[ActivityLogEntry] | None = None,
 ) -> bytes:
     """Generate a formal anonymized text analytics act (.txt)."""
     last_tc = str(summary.get("last_timecode", "00:00:00"))
@@ -165,6 +173,10 @@ def generate_txt_report(
                 f"Объект: {ev.object_id} | Длительность: {ev.duration_sec:.1f} с | "
                 f"{ev.details}"
             )
+
+    if activity_log is not None:
+        lines.extend(["", "[ОБЩИЙ ЛОГ АКТИВНОСТИ]"])
+        lines.append(format_activity_log_text(activity_log))
 
     lines.append("====================================================================")
     return "\n".join(lines).encode("utf-8")

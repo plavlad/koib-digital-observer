@@ -22,6 +22,7 @@ from core.privacy import anonymize_frame, compute_frame_health
 from core.report import (
     build_full_events,
     events_to_dataframe,
+    format_activity_log_text,
     generate_csv_report,
     generate_txt_report,
 )
@@ -184,6 +185,7 @@ def render_analytics_panel(
     metrics_placeholder: st.delta_generator.DeltaGenerator,
     status_placeholder: st.delta_generator.DeltaGenerator,
     table_placeholder: st.delta_generator.DeltaGenerator,
+    log_placeholder: st.delta_generator.DeltaGenerator,
     monitor1: KoibMonitor,
     monitor2: KoibMonitor | None,
     coordinator: DualKoibCoordinator | None,
@@ -191,14 +193,16 @@ def render_analytics_panel(
     reconciliation: ReconciliationResult,
     is_dual_mode: bool,
 ) -> None:
-    """Render live KPIs, zero-baseline telemetry, cross-camera link banner, and event log."""
+    """Render live KPIs, zero-baseline telemetry, cross-camera link banner, event table, and activity log."""
     if is_dual_mode and monitor2 is not None and coordinator is not None:
         events = coordinator.merged_events(monitor1, monitor2)
+        activity_entries = coordinator.merged_activity_log(monitor1, monitor2)
         last_tc = format_timecode(
             max(monitor1.last_timestamp_sec, monitor2.last_timestamp_sec)
         )
     else:
         events = monitor1.events
+        activity_entries = monitor1.activity_log
         last_tc = format_timecode(monitor1.last_timestamp_sec)
 
     full_events = build_full_events(events, reconciliation, last_tc)
@@ -256,12 +260,17 @@ def render_analytics_panel(
             st.info(rec_msg)
 
     with table_placeholder.container():
-        st.subheader("Журнал событий (обезличенный)")
+        st.subheader("Журнал аномалий (обезличенный)")
         df = events_to_dataframe(full_events)
         if df.empty:
-            st.caption("События и аномалии пока не зафиксированы.")
+            st.caption("Аномалии пока не зафиксированы.")
         else:
             st.dataframe(df, width="stretch", hide_index=True)
+
+    with log_placeholder.container():
+        st.subheader("📜 Общий лог активности")
+        recent_entries = activity_entries[-40:]
+        st.code(format_activity_log_text(recent_entries), language=None)
 
 
 def _open_webcam_or_error(camera_index: int, label: str) -> WebcamSource | None:
@@ -429,6 +438,21 @@ def main() -> None:
             "Показать маску отклонения от нуля",
             value=False,
         )
+        ignore_lighting_changes = st.toggle(
+            "Игнорировать изменение света (только объекты)",
+            value=True,
+            help="Нормализация освещённости + структурная фильтрация, чтобы не реагировать на включение/смену света.",
+        )
+        booth1_label = st.text_input(
+            "Название кабинки / КОИБ-1",
+            value="кабинка 1",
+        ).strip() or "кабинка 1"
+        booth2_label = "кабинка 2"
+        if is_dual_mode:
+            booth2_label = st.text_input(
+                "Название кабинки / КОИБ-2",
+                value="кабинка 2",
+            ).strip() or "кабинка 2"
 
         st.divider()
         st.subheader("3. Privacy by Design")
@@ -548,6 +572,7 @@ def main() -> None:
         baseline_diff_pixel_threshold=int(baseline_px_thresh),
         baseline_occupancy_pct=float(baseline_occ_pct),
         show_diff_overlay=bool(show_diff_overlay),
+        ignore_lighting_changes=bool(ignore_lighting_changes),
     )
 
     cfg1 = MonitorConfig(
@@ -556,7 +581,14 @@ def main() -> None:
         roi_w_pct=float(roi1_w),
         roi_h_pct=float(roi1_h),
         camera_name="КОИБ-1",
+        booth_label=booth1_label,
+        use_wall_clock_for_log=(src1_mode == "Веб-камера (живая демонстрация)"),
         **common_kwargs,
+    )
+    use_wall_2 = (
+        src1_mode == "Веб-камера (живая демонстрация)"
+        if src2_mode == "Общая камера 1 (вторая ROI-зона в кадре)"
+        else src2_mode == "Веб-камера (индекс 1+)"
     )
     cfg2 = MonitorConfig(
         roi_x_pct=float(roi2_x),
@@ -564,6 +596,8 @@ def main() -> None:
         roi_w_pct=float(roi2_w),
         roi_h_pct=float(roi2_h),
         camera_name="КОИБ-2",
+        booth_label=booth2_label,
+        use_wall_clock_for_log=use_wall_2,
         **common_kwargs,
     )
 
@@ -629,6 +663,7 @@ def main() -> None:
         metrics_placeholder = st.empty()
         status_placeholder = st.empty()
         table_placeholder = st.empty()
+        log_placeholder = st.empty()
         export_placeholder = st.empty()
     else:
         left_col, right_col = st.columns([1.25, 1.0], gap="large")
@@ -643,6 +678,7 @@ def main() -> None:
             metrics_placeholder = st.empty()
             status_placeholder = st.empty()
             table_placeholder = st.empty()
+            log_placeholder = st.empty()
             export_placeholder = st.empty()
 
     def build_summary_and_reconciliation() -> tuple[DualKoibSummary | None, ReconciliationResult, dict]:
@@ -707,6 +743,7 @@ def main() -> None:
         metrics_placeholder,
         status_placeholder,
         table_placeholder,
+        log_placeholder,
         monitor1,
         monitor2 if is_dual_mode else None,
         coordinator if is_dual_mode else None,
@@ -717,28 +754,39 @@ def main() -> None:
 
     def render_export_buttons() -> None:
         _, rec_now, summary_now = build_summary_and_reconciliation()
-        ev_now = (
-            coordinator.merged_events(monitor1, monitor2)
-            if is_dual_mode
-            else monitor1.events
-        )
+        if is_dual_mode:
+            ev_now = coordinator.merged_events(monitor1, monitor2)
+            log_now = coordinator.merged_activity_log(monitor1, monitor2)
+        else:
+            ev_now = monitor1.events
+            log_now = monitor1.activity_log
         csv_bytes = generate_csv_report(summary_now, ev_now, rec_now)
-        txt_bytes = generate_txt_report(summary_now, ev_now, rec_now)
+        txt_bytes = generate_txt_report(
+            summary_now, ev_now, rec_now, activity_log=log_now
+        )
+        log_bytes = format_activity_log_text(log_now).encode("utf-8")
 
         with export_placeholder.container():
             st.divider()
-            dl1, dl2 = st.columns(2)
+            dl1, dl2, dl3 = st.columns(3)
             dl1.download_button(
-                label="📥 Скачать автоматизированный акт видеоаналитики (.csv)",
+                label="📥 Акт видеоаналитики (.csv)",
                 data=csv_bytes,
                 file_name="koib_analytics_act.csv",
                 mime="text/csv",
                 width="stretch",
             )
             dl2.download_button(
-                label="📄 Скачать автоматизированный акт видеоаналитики (.txt)",
+                label="📄 Акт видеоаналитики (.txt)",
                 data=txt_bytes,
                 file_name="koib_analytics_act.txt",
+                mime="text/plain",
+                width="stretch",
+            )
+            dl3.download_button(
+                label="📜 Скачать общий лог (.txt)",
+                data=log_bytes,
+                file_name="koib_activity_log.txt",
                 mime="text/plain",
                 width="stretch",
             )
@@ -910,6 +958,7 @@ def main() -> None:
                     metrics_placeholder,
                     status_placeholder,
                     table_placeholder,
+                    log_placeholder,
                     monitor1,
                     monitor2 if is_dual_mode else None,
                     coordinator if is_dual_mode else None,

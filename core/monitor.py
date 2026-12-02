@@ -1,8 +1,9 @@
-"""Domain logic for KOIB zone tracking, anomaly detection, reconciliation, and overlays."""
+"""Domain logic for KOIB zone tracking, anomaly detection, activity log, and overlays."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import cv2
 import numpy as np
@@ -31,6 +32,9 @@ class MonitorConfig:
     baseline_diff_pixel_threshold: int = 22
     baseline_occupancy_pct: float = 8.0
     show_diff_overlay: bool = False
+    booth_label: str = "кабинка 1"
+    ignore_lighting_changes: bool = True
+    use_wall_clock_for_log: bool = False
 
 
 @dataclass
@@ -56,6 +60,17 @@ class AnomalyEvent:
     duration_sec: float
     details: str
     camera_name: str = "КОИБ-1"
+
+
+@dataclass
+class ActivityLogEntry:
+    """Human-readable anonymized booth activity log entry."""
+
+    timestamp_sec: float
+    time_label: str
+    camera_name: str
+    message: str
+    is_anomaly: bool = False
 
 
 @dataclass
@@ -97,6 +112,17 @@ def format_timecode(seconds: float) -> str:
     minutes = (total % 3600) // 60
     secs = total % 60
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def format_log_time(seconds: float, use_wall_clock: bool = False) -> str:
+    """Format timestamp with dots (HH.MM.SS) from local clock or video timecode."""
+    if use_wall_clock:
+        return datetime.now().strftime("%H.%M.%S")
+    total = max(0, int(round(seconds)))
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    secs = total % 60
+    return f"{hours:02d}.{minutes:02d}.{secs:02d}"
 
 
 def calculate_reconciliation(
@@ -160,11 +186,12 @@ def _camera_hud_tag(camera_name: str) -> str:
 
 @dataclass
 class KoibMonitor:
-    """Stateful KOIB ROI dwell tracker, baseline calibrator, occlusion detector, and HUD renderer."""
+    """Stateful KOIB ROI dwell tracker, baseline calibrator, activity logger, and HUD renderer."""
 
     config: MonitorConfig = field(default_factory=MonitorConfig)
     unique_roi_ids: set[int] = field(default_factory=set)
     events: list[AnomalyEvent] = field(default_factory=list)
+    activity_log: list[ActivityLogEntry] = field(default_factory=list)
     calibrator: BaselineCalibrator = field(default_factory=BaselineCalibrator)
     last_baseline_result: BaselineDiffResult | None = None
     baseline_occupancy_count: int = 0
@@ -176,6 +203,11 @@ class KoibMonitor:
     _active_occlusion_event: AnomalyEvent | None = None
     is_currently_occluded: bool = False
     last_timestamp_sec: float = 0.0
+    _booth_occupied: bool = False
+    _booth_enter_ts: float | None = None
+    _booth_last_seen_ts: float | None = None
+    _booth_had_anomaly: bool = False
+    _was_calibrated_logged: bool = False
 
     def __post_init__(self) -> None:
         self.sync_calibrator_config()
@@ -184,6 +216,24 @@ class KoibMonitor:
     def total_approaches(self) -> int:
         """Total unique approaches combining YOLO tracks and unmatched baseline occupancy."""
         return len(self.unique_roi_ids) + self.untracked_baseline_approaches
+
+    def _log_time(self, timestamp_sec: float) -> str:
+        return format_log_time(
+            timestamp_sec, use_wall_clock=self.config.use_wall_clock_for_log
+        )
+
+    def _append_log(
+        self, timestamp_sec: float, message: str, is_anomaly: bool = False
+    ) -> None:
+        self.activity_log.append(
+            ActivityLogEntry(
+                timestamp_sec=float(timestamp_sec),
+                time_label=self._log_time(timestamp_sec),
+                camera_name=self.config.camera_name,
+                message=message,
+                is_anomaly=is_anomaly,
+            )
+        )
 
     def sync_calibrator_config(self) -> None:
         """Keep BaselineCalibrator settings synchronized with MonitorConfig."""
@@ -195,6 +245,7 @@ class KoibMonitor:
             occupancy_threshold_pct=self.config.baseline_occupancy_pct,
             work_width=self.calibrator.config.work_width,
             work_height=self.calibrator.config.work_height,
+            ignore_lighting_changes=self.config.ignore_lighting_changes,
         )
 
     def start_calibration(self) -> None:
@@ -204,6 +255,7 @@ class KoibMonitor:
         self.last_baseline_result = None
         self._baseline_episode = None
         self.current_baseline_dwell_sec = 0.0
+        self._was_calibrated_logged = False
 
     def evaluate_baseline(
         self, frame_bgr: np.ndarray, timestamp_sec: float
@@ -246,10 +298,10 @@ class KoibMonitor:
         timestamp_sec: float,
         baseline_result: BaselineDiffResult | None,
         has_yolo_in_roi: bool,
-    ) -> None:
+    ) -> bool:
         if baseline_result is None or not baseline_result.is_calibrated:
             self.current_baseline_dwell_sec = 0.0
-            return
+            return False
 
         if baseline_result.is_occupied:
             if (
@@ -299,18 +351,27 @@ class KoibMonitor:
                     )
                     self.events.append(event)
                     self._baseline_episode.active_event = event
+                    self._booth_had_anomaly = True
+                    t_lbl = self._log_time(timestamp_sec)
+                    self._append_log(
+                        timestamp_sec,
+                        f"АНОМАЛИЯ — {t_lbl} {self.config.booth_label}: {event.anomaly_type} ({details})",
+                        is_anomaly=True,
+                    )
                 else:
                     self._baseline_episode.active_event.duration_sec = round(dwell, 1)
                     self._baseline_episode.active_event.details = details
-        else:
-            if (
-                self._baseline_episode is not None
-                and (timestamp_sec - self._baseline_episode.last_seen_ts)
-                > self.config.flicker_grace_sec
-            ):
-                self._baseline_episode = None
-            if self._baseline_episode is None:
-                self.current_baseline_dwell_sec = 0.0
+            return True
+
+        if (
+            self._baseline_episode is not None
+            and (timestamp_sec - self._baseline_episode.last_seen_ts)
+            > self.config.flicker_grace_sec
+        ):
+            self._baseline_episode = None
+        if self._baseline_episode is None:
+            self.current_baseline_dwell_sec = 0.0
+        return False
 
     def update(
         self,
@@ -322,7 +383,7 @@ class KoibMonitor:
         std_dev: float,
         baseline_result: BaselineDiffResult | None = None,
     ) -> dict[int, float]:
-        """Update dwell timers, Anomaly 1 (prolonged dwell), and Anomaly 2 (occlusion)."""
+        """Update dwell timers, activity log, Anomaly 1 (dwell), and Anomaly 2 (occlusion)."""
         self.last_timestamp_sec = max(self.last_timestamp_sec, float(timestamp_sec))
         if baseline_result is not None:
             self.last_baseline_result = baseline_result
@@ -332,6 +393,24 @@ class KoibMonitor:
             self._visits.clear()
             self.current_baseline_dwell_sec = 0.0
             return {}
+
+        if (
+            baseline_result is not None
+            and baseline_result.is_calibrated
+            and not self._was_calibrated_logged
+        ):
+            self._was_calibrated_logged = True
+            t_lbl = self._log_time(timestamp_sec)
+            self._append_log(
+                timestamp_sec,
+                f"{t_lbl} {self.config.booth_label} калибровка пустой сцены завершена",
+                is_anomaly=False,
+            )
+
+        occluded_now = (
+            mean_brightness < self.config.brightness_threshold
+            or std_dev < self.config.std_threshold
+        )
 
         roi = self.get_roi_rect(frame_w, frame_h)
         active_dwells: dict[int, float] = {}
@@ -360,20 +439,28 @@ class KoibMonitor:
 
             if visit.current_dwell_sec >= self.config.dwell_threshold_sec:
                 if visit.active_event is None:
+                    details = (
+                        f"Пребывание в зоне КОИБ превысило порог "
+                        f"{self.config.dwell_threshold_sec:.0f} с"
+                    )
                     event = AnomalyEvent(
                         timecode=format_timecode(visit.visit_start_ts),
                         timestamp_sec=visit.visit_start_ts,
                         anomaly_type="Подозрение на вброс / затянувшийся подход",
                         object_id=f"ID-{det.track_id}",
                         duration_sec=round(visit.current_dwell_sec, 1),
-                        details=(
-                            f"Пребывание в зоне КОИБ превысило порог "
-                            f"{self.config.dwell_threshold_sec:.0f} с"
-                        ),
+                        details=details,
                         camera_name=self.config.camera_name,
                     )
                     self.events.append(event)
                     visit.active_event = event
+                    self._booth_had_anomaly = True
+                    t_lbl = self._log_time(timestamp_sec)
+                    self._append_log(
+                        timestamp_sec,
+                        f"АНОМАЛИЯ — {t_lbl} {self.config.booth_label}: {event.anomaly_type} ({event.object_id})",
+                        is_anomaly=True,
+                    )
                 else:
                     visit.active_event.duration_sec = round(visit.current_dwell_sec, 1)
 
@@ -385,18 +472,59 @@ class KoibMonitor:
         for tid in stale_ids:
             del self._visits[tid]
 
-        # Empty-scene divergence fallback occupancy & prolonged-dwell detection
-        self._update_baseline_occupancy(
-            timestamp_sec=timestamp_sec,
-            baseline_result=baseline_result,
-            has_yolo_in_roi=len(active_dwells) > 0,
-        )
+        # Avoid fake 'человек зашёл' when camera lens is covered (occluded_now)
+        if occluded_now:
+            baseline_occupied_now = False
+            self.current_baseline_dwell_sec = 0.0
+        else:
+            baseline_occupied_now = self._update_baseline_occupancy(
+                timestamp_sec=timestamp_sec,
+                baseline_result=baseline_result,
+                has_yolo_in_roi=len(active_dwells) > 0,
+            )
+
+        # Chronological booth enter/exit log
+        occupied_now = bool(active_dwells) or baseline_occupied_now
+        if occupied_now:
+            self._booth_last_seen_ts = timestamp_sec
+            if not self._booth_occupied:
+                self._booth_occupied = True
+                self._booth_enter_ts = timestamp_sec
+                self._booth_had_anomaly = any(
+                    d >= self.config.dwell_threshold_sec for d in active_dwells.values()
+                )
+                t_lbl = self._log_time(timestamp_sec)
+                self._append_log(
+                    timestamp_sec,
+                    f"{t_lbl} {self.config.booth_label} человек зашёл",
+                    is_anomaly=False,
+                )
+        elif self._booth_occupied and self._booth_last_seen_ts is not None:
+            if (timestamp_sec - self._booth_last_seen_ts) > self.config.flicker_grace_sec:
+                enter_ts = (
+                    self._booth_enter_ts
+                    if self._booth_enter_ts is not None
+                    else self._booth_last_seen_ts
+                )
+                dwell = max(0.0, self._booth_last_seen_ts - enter_ts)
+                t_lbl = self._log_time(timestamp_sec)
+                self._append_log(
+                    timestamp_sec,
+                    f"{t_lbl} {self.config.booth_label} человек вышел (в зоне {dwell:.1f} с)",
+                    is_anomaly=False,
+                )
+                if self._booth_had_anomaly:
+                    self._append_log(
+                        timestamp_sec,
+                        "АНОМАЛИЯ",
+                        is_anomaly=True,
+                    )
+                self._booth_occupied = False
+                self._booth_enter_ts = None
+                self._booth_last_seen_ts = None
+                self._booth_had_anomaly = False
 
         # Anomaly 2: Camera view occlusion (brightness drop or flat image variance)
-        occluded_now = (
-            mean_brightness < self.config.brightness_threshold
-            or std_dev < self.config.std_threshold
-        )
         if occluded_now:
             if self._occlusion_start_ts is None:
                 self._occlusion_start_ts = timestamp_sec
@@ -419,6 +547,12 @@ class KoibMonitor:
                     )
                     self.events.append(event)
                     self._active_occlusion_event = event
+                    t_lbl = self._log_time(timestamp_sec)
+                    self._append_log(
+                        timestamp_sec,
+                        f"АНОМАЛИЯ — {t_lbl} {self.config.booth_label}: {event.anomaly_type} ({details})",
+                        is_anomaly=True,
+                    )
                 else:
                     self._active_occlusion_event.duration_sec = round(occ_duration, 1)
                     self._active_occlusion_event.details = details
@@ -481,7 +615,7 @@ class KoibMonitor:
         cam_tag = _camera_hud_tag(self.config.camera_name)
         roi_label = f"ROI: {cam_tag}"
         if baseline is not None and baseline.is_calibrated:
-            occ_state = "OCCUPIED" if baseline.is_occupied else "EMPTY"
+            occ_state = "OBJECT" if baseline.is_occupied else "EMPTY"
             roi_label += f" | DIFF:{baseline.roi_diff_pct:.1f}% [{occ_state}]"
 
         cv2.putText(

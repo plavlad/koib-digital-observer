@@ -1,4 +1,4 @@
-"""Stabilized empty-scene ('zero') calibration and ROI background-difference detector."""
+"""Stabilized empty-scene ('zero') calibration and lighting-invariant object detector."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import numpy as np
 
 @dataclass
 class BaselineConfig:
-    """Parameters for empty-scene calibration and background divergence detection."""
+    """Parameters for empty-scene calibration and object-only divergence detection."""
 
     calibration_duration_sec: float = 3.0
     min_calibration_frames: int = 5
@@ -19,6 +19,10 @@ class BaselineConfig:
     occupancy_threshold_pct: float = 8.0
     work_width: int = 160
     work_height: int = 120
+    ignore_lighting_changes: bool = True
+    min_object_blob_pct: float = 3.0
+    structure_refl_threshold: float = 16.0
+    structure_grad_threshold: float = 18.0
 
 
 @dataclass
@@ -32,11 +36,13 @@ class BaselineDiffResult:
     mean_abs_diff: float
     is_occupied: bool
     diff_mask_roi: np.ndarray | None = None
+    object_blob_count: int = 0
+    largest_blob_pct: float = 0.0
 
 
 @dataclass
 class BaselineCalibrator:
-    """Builds a stabilized median empty-scene frame in RAM and measures ROI divergence."""
+    """Builds a stabilized median empty-scene frame in RAM and detects real objects."""
 
     config: BaselineConfig = field(default_factory=BaselineConfig)
     baseline_gray: np.ndarray | None = None
@@ -87,13 +93,126 @@ class BaselineCalibrator:
         ry2 = max(ry1 + 1, min(h_tot, ry1 + max(1, int(round(h_tot * (h_pct / 100.0))))))
         return rx1, ry1, rx2, ry2
 
+    def _normalize_illumination(
+        self,
+        cur_gray: np.ndarray,
+        base_gray: np.ndarray,
+        roi_bounds: tuple[int, int, int, int],
+    ) -> np.ndarray:
+        """Match global brightness & contrast to baseline using reference pixels outside ROI."""
+        cur = cur_gray.astype(np.float32)
+        base = base_gray.astype(np.float32)
+
+        rx1, ry1, rx2, ry2 = roi_bounds
+        outside = np.ones_like(cur, dtype=bool)
+        outside[ry1:ry2, rx1:rx2] = False
+
+        if np.count_nonzero(outside) >= 0.15 * cur.size:
+            cur_ref = cur[outside]
+            base_ref = base[outside]
+        else:
+            cur_ref = cur.ravel()
+            base_ref = base.ravel()
+
+        m_cur = float(np.median(cur_ref))
+        m_base = float(np.median(base_ref))
+        s_cur = float(np.median(np.abs(cur_ref - m_cur))) * 1.4826
+        s_base = float(np.median(np.abs(base_ref - m_base))) * 1.4826
+
+        if s_base >= 3.0 and s_cur >= 3.0:
+            cur_norm = (cur - m_cur) * (s_base / s_cur) + m_base
+        else:
+            cur_norm = cur - (m_cur - m_base)
+
+        return np.clip(cur_norm, 0.0, 255.0).astype(np.float32)
+
+    def _object_mask_roi(
+        self,
+        cur_norm: np.ndarray,
+        base_gray: np.ndarray,
+        roi_bounds: tuple[int, int, int, int],
+    ) -> tuple[np.ndarray, float, float, int, float]:
+        """Extract connected physical object blobs inside ROI while ignoring lighting shifts."""
+        rx1, ry1, rx2, ry2 = roi_bounds
+        base_f = base_gray.astype(np.float32)
+        norm_diff = np.abs(cur_norm - base_f)
+        norm_diff_roi = norm_diff[ry1:ry2, rx1:rx2]
+        mean_abs_diff = float(norm_diff_roi.mean())
+
+        if self.config.ignore_lighting_changes:
+            # Local Retinex reflectance invariance suppresses smooth directional lighting
+            illum_cur = cv2.GaussianBlur(cur_norm, (31, 31), sigmaX=12.0)
+            illum_base = cv2.GaussianBlur(base_f, (31, 31), sigmaX=12.0)
+            refl_cur = np.log1p(np.maximum(cur_norm, 0.0)) - np.log1p(
+                np.maximum(illum_cur, 0.0)
+            )
+            refl_base = np.log1p(np.maximum(base_f, 0.0)) - np.log1p(
+                np.maximum(illum_base, 0.0)
+            )
+            refl_diff_roi = (np.abs(refl_cur - refl_base) * 255.0)[ry1:ry2, rx1:rx2]
+
+            # Sobel gradient magnitude difference captures object edges/silhouettes
+            gx_cur = cv2.Sobel(cur_norm, cv2.CV_32F, 1, 0, ksize=3)
+            gy_cur = cv2.Sobel(cur_norm, cv2.CV_32F, 0, 1, ksize=3)
+            grad_cur = cv2.magnitude(gx_cur, gy_cur)
+
+            gx_base = cv2.Sobel(base_f, cv2.CV_32F, 1, 0, ksize=3)
+            gy_base = cv2.Sobel(base_f, cv2.CV_32F, 0, 1, ksize=3)
+            grad_base = cv2.magnitude(gx_base, gy_base)
+
+            grad_diff_roi = np.abs(grad_cur - grad_base)[ry1:ry2, rx1:rx2]
+
+            cand = (norm_diff_roi >= float(self.config.diff_pixel_threshold)) & (
+                (refl_diff_roi >= float(self.config.structure_refl_threshold))
+                | (grad_diff_roi >= float(self.config.structure_grad_threshold))
+            )
+        else:
+            cand = norm_diff_roi >= float(self.config.diff_pixel_threshold)
+
+        roi_bin = (cand.astype(np.uint8)) * 255
+        roi_bin = cv2.morphologyEx(
+            roi_bin, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8)
+        )
+        roi_bin = cv2.morphologyEx(
+            roi_bin, cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8)
+        )
+
+        roi_area = max(1, int(roi_bin.size))
+        min_blob_px = max(
+            8, int(round(roi_area * float(self.config.min_object_blob_pct) / 100.0))
+        )
+
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            roi_bin, connectivity=8
+        )
+        clean_roi = np.zeros_like(roi_bin)
+        blob_count = 0
+        largest_area = 0
+
+        for lbl in range(1, num_labels):
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if area >= min_blob_px:
+                clean_roi[labels == lbl] = 255
+                blob_count += 1
+                if area > largest_area:
+                    largest_area = area
+
+        full_mask = np.zeros(
+            (self.config.work_height, self.config.work_width), dtype=np.uint8
+        )
+        full_mask[ry1:ry2, rx1:rx2] = clean_roi
+
+        roi_diff_pct = float(np.count_nonzero(clean_roi)) / float(roi_area) * 100.0
+        largest_blob_pct = float(largest_area) / float(roi_area) * 100.0
+        return full_mask, roi_diff_pct, mean_abs_diff, blob_count, largest_blob_pct
+
     def process_frame(
         self,
         frame_bgr: np.ndarray,
         timestamp_sec: float,
         roi_pct: tuple[float, float, float, float],
     ) -> BaselineDiffResult:
-        """Either collect empty-scene calibration samples or measure divergence from zero."""
+        """Either collect empty-scene calibration samples or detect object divergence."""
         if self.is_calibrating:
             if self._calibration_start_ts is None:
                 self._calibration_start_ts = float(timestamp_sec)
@@ -124,6 +243,8 @@ class BaselineCalibrator:
                     mean_abs_diff=0.0,
                     is_occupied=False,
                     diff_mask_roi=None,
+                    object_blob_count=0,
+                    largest_blob_pct=0.0,
                 )
 
             time_prog = min(1.0, elapsed / target_dur)
@@ -137,6 +258,8 @@ class BaselineCalibrator:
                 mean_abs_diff=0.0,
                 is_occupied=False,
                 diff_mask_roi=None,
+                object_blob_count=0,
+                largest_blob_pct=0.0,
             )
 
         if self.baseline_gray is None:
@@ -148,23 +271,26 @@ class BaselineCalibrator:
                 mean_abs_diff=0.0,
                 is_occupied=False,
                 diff_mask_roi=None,
+                object_blob_count=0,
+                largest_blob_pct=0.0,
             )
 
         cur_gray = self._prepare_lowres_gray(frame_bgr)
-        diff = cv2.absdiff(cur_gray, self.baseline_gray)
-        rx1, ry1, rx2, ry2 = self._roi_bounds(roi_pct)
-        roi_diff = diff[ry1:ry2, rx1:rx2]
+        roi_bounds = self._roi_bounds(roi_pct)
+        if self.config.ignore_lighting_changes:
+            cur_norm = self._normalize_illumination(
+                cur_gray, self.baseline_gray, roi_bounds
+            )
+        else:
+            cur_norm = cur_gray.astype(np.float32)
 
-        total_px = max(1, int(roi_diff.size))
-        changed = roi_diff >= int(self.config.diff_pixel_threshold)
-        roi_diff_pct = float(np.count_nonzero(changed)) / float(total_px) * 100.0
-        mean_abs_diff = float(roi_diff.mean())
-        is_occupied = roi_diff_pct >= float(self.config.occupancy_threshold_pct)
-
-        mask = np.zeros(
-            (self.config.work_height, self.config.work_width), dtype=np.uint8
+        mask, roi_diff_pct, mean_abs_diff, blob_count, largest_blob_pct = (
+            self._object_mask_roi(cur_norm, self.baseline_gray, roi_bounds)
         )
-        mask[ry1:ry2, rx1:rx2][changed] = 255
+        is_occupied = (
+            blob_count > 0
+            and roi_diff_pct >= float(self.config.occupancy_threshold_pct)
+        )
 
         return BaselineDiffResult(
             is_calibrated=True,
@@ -174,4 +300,6 @@ class BaselineCalibrator:
             mean_abs_diff=mean_abs_diff,
             is_occupied=is_occupied,
             diff_mask_roi=mask,
+            object_blob_count=blob_count,
+            largest_blob_pct=largest_blob_pct,
         )

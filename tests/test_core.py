@@ -19,7 +19,12 @@ from core.monitor import (
 )
 from core.multi_camera import DualKoibConfig, DualKoibCoordinator
 from core.privacy import anonymize_frame, compute_frame_health
-from core.report import events_to_dataframe, generate_csv_report, generate_txt_report
+from core.report import (
+    events_to_dataframe,
+    format_activity_log_text,
+    generate_csv_report,
+    generate_txt_report,
+)
 from core.video_source import InMemoryVideoSource
 
 
@@ -380,3 +385,97 @@ def test_report_includes_camera_column_and_dual_metadata() -> None:
     txt = generate_txt_report(summary, coord.merged_events(m1, m2), rec).decode("utf-8")
     assert "КОИБ-1=5, КОИБ-2=5" in txt
     assert "Синхронное перекрытие обеих камер КОИБ" in txt
+
+
+def test_baseline_ignores_global_and_directional_lighting_changes() -> None:
+    cfg = BaselineConfig(
+        calibration_duration_sec=1.0,
+        min_calibration_frames=5,
+        diff_pixel_threshold=22,
+        occupancy_threshold_pct=8.0,
+        ignore_lighting_changes=True,
+    )
+    cal = BaselineCalibrator(config=cfg)
+    cal.start_calibration()
+
+    # Create a textured booth background (walls + desk pattern) so scene has real structure
+    h, w = 240, 320
+    yy, xx = np.mgrid[0:h, 0:w]
+    tex = (110 + 18 * np.sin(xx / 24.0) + 14 * np.cos(yy / 20.0)).astype(np.float32)
+    base_bg = np.stack([tex, tex, tex], axis=-1).clip(0, 255).astype(np.uint8)
+    roi = (20.0, 20.0, 60.0, 60.0)
+
+    for i in range(6):
+        cal.process_frame(base_bg, timestamp_sec=i * 0.25, roi_pct=roi)
+    assert cal.is_calibrated
+
+    # (a) Global lamp turned on: brighter (+60) and contrast scaled (x1.4)
+    bright_bg = np.clip(base_bg.astype(np.float32) * 1.4 + 60.0, 0, 255).astype(np.uint8)
+    res_bright = cal.process_frame(bright_bg, timestamp_sec=2.0, roi_pct=roi)
+    assert not res_bright.is_occupied
+    assert res_bright.object_blob_count == 0
+
+    # (b) Global dimming: lights dimmed (x0.55)
+    dim_bg = np.clip(base_bg.astype(np.float32) * 0.55, 0, 255).astype(np.uint8)
+    res_dim = cal.process_frame(dim_bg, timestamp_sec=2.5, roi_pct=roi)
+    assert not res_dim.is_occupied
+    assert res_dim.object_blob_count == 0
+
+    # (c) Smooth directional side-lighting gradient (+55 left to -15 right)
+    grad_x = np.linspace(55.0, -15.0, w, dtype=np.float32)[None, :, None]
+    side_lit_bg = np.clip(base_bg.astype(np.float32) + grad_x, 0, 255).astype(np.uint8)
+    res_side = cal.process_frame(side_lit_bg, timestamp_sec=3.0, roi_pct=roi)
+    assert not res_side.is_occupied
+    assert res_side.object_blob_count == 0
+
+    # Real physical object enters ROI even while lights are brighter
+    obj_scene = bright_bg.copy()
+    obj_scene[70:180, 110:210] = (35, 35, 35)
+    res_obj = cal.process_frame(obj_scene, timestamp_sec=3.5, roi_pct=roi)
+    assert res_obj.is_occupied
+    assert res_obj.object_blob_count >= 1
+
+
+def test_activity_log_enter_exit_and_anomaly() -> None:
+    cfg = MonitorConfig(
+        roi_x_pct=20.0,
+        roi_y_pct=20.0,
+        roi_w_pct=60.0,
+        roi_h_pct=60.0,
+        dwell_threshold_sec=5.0,
+        flicker_grace_sec=1.5,
+        camera_name="КОИБ-3",
+        booth_label="кабинка 3",
+        use_wall_clock_for_log=False,
+    )
+    monitor = KoibMonitor(config=cfg)
+    det = [Detection(track_id=4, x1=260, y1=160, x2=380, y2=320)]
+
+    # Person enters and stays past 5s threshold
+    for t in range(0, 7):
+        monitor.update(float(t), 640, 480, det, mean_brightness=120.0, std_dev=35.0)
+
+    # Person exits (empty for > flicker_grace_sec)
+    monitor.update(7.5, 640, 480, [], mean_brightness=120.0, std_dev=35.0)
+    monitor.update(9.0, 640, 480, [], mean_brightness=120.0, std_dev=35.0)
+
+    log_text = format_activity_log_text(monitor.activity_log)
+    assert "кабинка 3 человек зашёл" in log_text
+    assert "кабинка 3 человек вышел" in log_text
+    assert "АНОМАЛИЯ" in log_text
+
+    rec = calculate_reconciliation(1, 1, 1)
+    txt = generate_txt_report(
+        {
+            "source_name": "Тест",
+            "approaches": 1,
+            "protocol_ballots": 1,
+            "ballots_per_voter": 1,
+            "last_timecode": "00:00:09",
+        },
+        monitor.events,
+        rec,
+        activity_log=monitor.activity_log,
+    ).decode("utf-8")
+    assert "[ОБЩИЙ ЛОГ АКТИВНОСТИ]" in txt
+    assert "кабинка 3 человек зашёл" in txt
