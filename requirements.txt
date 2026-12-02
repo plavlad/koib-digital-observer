@@ -1,0 +1,6 @@
+ultralytics
+opencv-python
+streamlit
+pandas
+av
+lap
