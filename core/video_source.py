@@ -5,9 +5,8 @@ from __future__ import annotations
 import io
 import sys
 import time
-from typing import Iterator
+from typing import Any, Iterator
 
-import av
 import cv2
 import numpy as np
 
@@ -19,9 +18,6 @@ class WebcamSource:
         self.camera_index = int(camera_index)
         if sys.platform == "darwin":
             self._cap = cv2.VideoCapture(self.camera_index, cv2.CAP_AVFOUNDATION)
-            if not self._cap.isOpened():
-                self._cap.release()
-                self._cap = cv2.VideoCapture(self.camera_index)
         else:
             self._cap = cv2.VideoCapture(self.camera_index)
 
@@ -63,6 +59,9 @@ class InMemoryVideoSource:
         if not video_bytes:
             raise ValueError("Video byte buffer is empty")
 
+        # Lazy-import PyAV so webcam mode does not load av's bundled libavdevice alongside cv2.
+        import av
+
         self._buffer = io.BytesIO(video_bytes)
         self._container = av.open(self._buffer)
         if not self._container.streams.video:
@@ -75,7 +74,7 @@ class InMemoryVideoSource:
         if self.fps <= 0:
             self.fps = 25.0
 
-        self._frame_iter: Iterator[av.VideoFrame] = self._container.decode(video=0)
+        self._frame_iter: Iterator[Any] = self._container.decode(video=0)
         self._frame_idx = 0
 
     def is_opened(self) -> bool:

@@ -195,5 +195,27 @@ def test_yolo_track_smoke() -> None:
     model = YOLO("yolov8n.pt")
     frame = np.zeros((480, 640, 3), dtype=np.uint8)
     anon = anonymize_frame(frame, pixel_width=160, silhouette_mode=False)
-    results = model.track(anon, persist=True, classes=[0], conf=0.25, verbose=False)
+    results = model.track(
+        anon,
+        persist=True,
+        classes=[0],
+        tracker="bytetrack.yaml",
+        conf=0.25,
+        verbose=False,
+    )
     assert len(results) == 1
+
+
+def test_run_launcher_and_lazy_av_import() -> None:
+    import py_compile
+    import subprocess
+    import sys
+
+    py_compile.compile("run.py", doraise=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, core.video_source; assert 'av' not in sys.modules"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

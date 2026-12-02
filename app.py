@@ -389,9 +389,9 @@ def main() -> None:
                 st.session_state["running"] = False
                 st.session_state["camera_error"] = (
                     f"Не удалось открыть веб-камеру (индекс {camera_index}). "
-                    "Проверьте, что камера подключена и не занята другим приложением. "
-                    "На macOS разрешите доступ к камере: «Системные настройки → "
-                    "Конфиденциальность и безопасность → Камера» для терминала/IDE."
+                    "На macOS запускайте приложение командой `python run.py` (она запрашивает "
+                    "доступ к камере на главном потоке macOS до старта Streamlit) и проверьте: "
+                    "«Системные настройки → Конфиденциальность и безопасность → Камера» для терминала/IDE."
                 )
                 st.rerun()
         else:
@@ -434,6 +434,7 @@ def main() -> None:
                 anon_frame,
                 persist=True,
                 classes=[0],
+                tracker="bytetrack.yaml",
                 conf=conf_threshold,
                 verbose=False,
             )
