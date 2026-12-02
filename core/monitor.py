@@ -8,6 +8,11 @@ from datetime import datetime
 import cv2
 import numpy as np
 
+from core.appearance import (
+    AppearanceConfig,
+    EphemeralSilhouetteMemory,
+    extract_silhouette_signature,
+)
 from core.baseline import BaselineCalibrator, BaselineConfig, BaselineDiffResult
 
 
@@ -35,6 +40,10 @@ class MonitorConfig:
     booth_label: str = "кабинка 1"
     ignore_lighting_changes: bool = True
     use_wall_clock_for_log: bool = False
+    enable_appearance_check: bool = True
+    appearance_ttl_min: int = 10
+    appearance_repeat_threshold: int = 3
+    appearance_similarity_threshold: float = 0.78
 
 
 @dataclass
@@ -92,6 +101,9 @@ class _ActiveVisit:
     last_seen_ts: float
     current_dwell_sec: float = 0.0
     active_event: AnomalyEvent | None = None
+    appearance_registered: bool = False
+    repeat_count: int = 0
+    repeat_alert: bool = False
 
 
 @dataclass
@@ -193,6 +205,9 @@ class KoibMonitor:
     events: list[AnomalyEvent] = field(default_factory=list)
     activity_log: list[ActivityLogEntry] = field(default_factory=list)
     calibrator: BaselineCalibrator = field(default_factory=BaselineCalibrator)
+    appearance_memory: EphemeralSilhouetteMemory = field(
+        default_factory=EphemeralSilhouetteMemory
+    )
     last_baseline_result: BaselineDiffResult | None = None
     baseline_occupancy_count: int = 0
     untracked_baseline_approaches: int = 0
@@ -236,7 +251,7 @@ class KoibMonitor:
         )
 
     def sync_calibrator_config(self) -> None:
-        """Keep BaselineCalibrator settings synchronized with MonitorConfig."""
+        """Keep BaselineCalibrator and EphemeralSilhouetteMemory settings synchronized."""
         self.calibrator.config = BaselineConfig(
             calibration_duration_sec=self.config.calibration_duration_sec,
             min_calibration_frames=self.calibrator.config.min_calibration_frames,
@@ -246,6 +261,13 @@ class KoibMonitor:
             work_width=self.calibrator.config.work_width,
             work_height=self.calibrator.config.work_height,
             ignore_lighting_changes=self.config.ignore_lighting_changes,
+        )
+        self.appearance_memory.config = AppearanceConfig(
+            enabled=self.config.enable_appearance_check,
+            ttl_sec=float(max(1, int(self.config.appearance_ttl_min))) * 60.0,
+            repeat_threshold=max(2, int(self.config.appearance_repeat_threshold)),
+            similarity_threshold=float(self.config.appearance_similarity_threshold),
+            min_visit_gap_sec=self.appearance_memory.config.min_visit_gap_sec,
         )
 
     def start_calibration(self) -> None:
@@ -382,9 +404,12 @@ class KoibMonitor:
         mean_brightness: float,
         std_dev: float,
         baseline_result: BaselineDiffResult | None = None,
+        anon_frame_bgr: np.ndarray | None = None,
     ) -> dict[int, float]:
-        """Update dwell timers, activity log, Anomaly 1 (dwell), and Anomaly 2 (occlusion)."""
+        """Update dwell timers, repeat-silhouette checks, activity log, and anomalies."""
         self.last_timestamp_sec = max(self.last_timestamp_sec, float(timestamp_sec))
+        self.sync_calibrator_config()
+        self.appearance_memory.purge_expired(timestamp_sec)
         if baseline_result is not None:
             self.last_baseline_result = baseline_result
 
@@ -436,6 +461,55 @@ class KoibMonitor:
                 visit.current_dwell_sec = max(0.0, timestamp_sec - visit.visit_start_ts)
 
             active_dwells[det.track_id] = visit.current_dwell_sec
+
+            if (
+                not visit.appearance_registered
+                and self.config.enable_appearance_check
+                and not self.config.silhouette_mode
+                and anon_frame_bgr is not None
+            ):
+                sig = extract_silhouette_signature(
+                    anon_frame_bgr, det.x1, det.y1, det.x2, det.y2
+                )
+                if sig is not None:
+                    match = self.appearance_memory.register_visit(
+                        timestamp_sec=timestamp_sec,
+                        track_id=det.track_id,
+                        signature=sig,
+                    )
+                    visit.appearance_registered = True
+                    visit.repeat_count = match.visit_count
+                    visit.repeat_alert = match.is_repeat_alert
+                    if match.is_repeat_alert:
+                        achrom_note = (
+                            "; тёмная/нейтральная одежда — требует проверки наблюдателем"
+                            if match.is_achromatic
+                            else ""
+                        )
+                        details = (
+                            f"Схожий силуэт одежды/роста (сходство {match.similarity * 100:.0f}%) "
+                            f"зафиксирован {match.visit_count}-й раз за "
+                            f"{self.config.appearance_ttl_min} мин (без биометрии){achrom_note}"
+                        )
+                        event = AnomalyEvent(
+                            timecode=format_timecode(timestamp_sec),
+                            timestamp_sec=float(timestamp_sec),
+                            anomaly_type="Повторный схожий силуэт у КОИБ",
+                            object_id=f"СИЛУЭТ-S{match.cluster_id}",
+                            duration_sec=0.0,
+                            details=details,
+                            camera_name=self.config.camera_name,
+                        )
+                        self.events.append(event)
+                        self._booth_had_anomaly = True
+                        t_lbl = self._log_time(timestamp_sec)
+                        self._append_log(
+                            timestamp_sec,
+                            f"АНОМАЛИЯ — {t_lbl} {self.config.booth_label}: "
+                            f"Повторный схожий силуэт ({match.visit_count}-й подход, "
+                            f"сходство {match.similarity * 100:.0f}%)",
+                            is_anomaly=True,
+                        )
 
             if visit.current_dwell_sec >= self.config.dwell_threshold_sec:
                 if visit.active_event is None:
@@ -492,7 +566,7 @@ class KoibMonitor:
                 self._booth_enter_ts = timestamp_sec
                 self._booth_had_anomaly = any(
                     d >= self.config.dwell_threshold_sec for d in active_dwells.values()
-                )
+                ) or any(v.repeat_alert for v in self._visits.values())
                 t_lbl = self._log_time(timestamp_sec)
                 self._append_log(
                     timestamp_sec,
@@ -629,15 +703,25 @@ class KoibMonitor:
             cv2.LINE_AA,
         )
 
-        # Person detections + dwell timer
+        # Person detections + dwell timer + repeat-silhouette badge
         for det in detections:
             in_roi = det.track_id in active_dwells
             dwell = active_dwells.get(det.track_id, 0.0)
             is_over_limit = in_roi and dwell >= self.config.dwell_threshold_sec
+            visit = self._visits.get(det.track_id)
+            repeat_cnt = visit.repeat_count if visit is not None else 0
+            is_repeat = (
+                in_roi
+                and repeat_cnt >= self.config.appearance_repeat_threshold
+            )
 
             if is_over_limit:
                 box_color = (0, 0, 255)
-                label = f"ID:{det.track_id} | {dwell:.1f}s [ALERT]"
+                suffix = f" [REPEAT x{repeat_cnt}]" if is_repeat else ""
+                label = f"ID:{det.track_id} | {dwell:.1f}s [ALERT]{suffix}"
+            elif is_repeat:
+                box_color = (0, 140, 255)
+                label = f"ID:{det.track_id} | {dwell:.1f}s [REPEAT x{repeat_cnt}]"
             elif in_roi:
                 box_color = (0, 215, 255)
                 label = f"ID:{det.track_id} | {dwell:.1f}s"

@@ -170,6 +170,7 @@ def _process_single_frame(
         mean_brightness=mean_brightness,
         std_dev=std_dev,
         baseline_result=baseline_res,
+        anon_frame_bgr=anon_frame,
     )
     annotated_bgr = monitor.draw_overlay(
         anon_frame,
@@ -217,7 +218,9 @@ def render_analytics_panel(
             m5.metric("Расчётная явка", f"{reconciliation.expected_voters:.1f}")
             st.caption(
                 f"Калибровка «ноль»: **КОИБ-1:** {_baseline_status_text(monitor1)} | "
-                f"**КОИБ-2:** {_baseline_status_text(monitor2)}"
+                f"**КОИБ-2:** {_baseline_status_text(monitor2)} | "
+                f"Силуэтов в ОЗУ (TTL {monitor1.config.appearance_ttl_min} мин): "
+                f"{monitor1.appearance_memory.active_cluster_count + monitor2.appearance_memory.active_cluster_count}"
             )
         else:
             m1, m2, m3, m4 = st.columns(4)
@@ -231,7 +234,11 @@ def render_analytics_panel(
             )
             m3.metric("Отклонение от нуля", diff_val)
             m4.metric("Расчётная явка", f"{reconciliation.expected_voters:.1f}")
-            st.caption(f"Калибровка «ноль»: **{_baseline_status_text(monitor1)}**")
+            st.caption(
+                f"Калибровка «ноль»: **{_baseline_status_text(monitor1)}** | "
+                f"Силуэтов в ОЗУ (TTL {monitor1.config.appearance_ttl_min} мин): "
+                f"{monitor1.appearance_memory.active_cluster_count}"
+            )
 
     with status_placeholder.container():
         if is_dual_mode and dual_summary is not None:
@@ -511,6 +518,30 @@ def main() -> None:
             value=15,
             step=1,
         )
+        enable_appearance_check = st.toggle(
+            "Повторный силуэт одежды/роста (ОЗУ, без лиц)",
+            value=True,
+            help="Хранит грубый вектор цвета одежды и пропорций роста в ОЗУ (без головы/лица) для выявления повторных заходов.",
+        )
+        if enable_appearance_check and silhouette_mode:
+            st.caption(
+                "⚠️ В режиме «Только силуэты / ЧБ» цвет одежды недоступен — "
+                "проверка повторного силуэта временно отключена."
+            )
+        appearance_repeat_threshold = st.slider(
+            "Порог повторных подходов силуэта (раз)",
+            min_value=2,
+            max_value=6,
+            value=3,
+            step=1,
+        )
+        appearance_ttl_min = st.slider(
+            "Время хранения силуэта в ОЗУ (TTL, мин)",
+            min_value=1,
+            max_value=30,
+            value=10,
+            step=1,
+        )
         with st.expander("Параметры перекрытия камеры и детекции"):
             occlusion_duration = st.slider(
                 "Аномалия 2: длительность перекрытия (сек)",
@@ -539,6 +570,13 @@ def main() -> None:
                 max_value=0.85,
                 value=0.35,
                 step=0.05,
+            )
+            appearance_similarity_threshold = st.slider(
+                "Порог сходства одежды/роста",
+                min_value=0.60,
+                max_value=0.95,
+                value=0.78,
+                step=0.02,
             )
 
         st.divider()
@@ -573,6 +611,10 @@ def main() -> None:
         baseline_occupancy_pct=float(baseline_occ_pct),
         show_diff_overlay=bool(show_diff_overlay),
         ignore_lighting_changes=bool(ignore_lighting_changes),
+        enable_appearance_check=bool(enable_appearance_check),
+        appearance_ttl_min=int(appearance_ttl_min),
+        appearance_repeat_threshold=int(appearance_repeat_threshold),
+        appearance_similarity_threshold=float(appearance_similarity_threshold),
     )
 
     cfg1 = MonitorConfig(

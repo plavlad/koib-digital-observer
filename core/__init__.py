@@ -1,5 +1,13 @@
 """Core modules for the KOIB Digital Observer (Privacy by Design)."""
 
+from core.appearance import (
+    AppearanceConfig,
+    AppearanceMatchResult,
+    EphemeralSilhouetteMemory,
+    SilhouetteSignature,
+    extract_silhouette_signature,
+    signature_similarity,
+)
 from core.baseline import BaselineCalibrator, BaselineConfig, BaselineDiffResult
 from core.monitor import (
     ActivityLogEntry,
@@ -26,6 +34,8 @@ from core.video_source import InMemoryVideoSource, WebcamSource
 __all__ = [
     "ActivityLogEntry",
     "AnomalyEvent",
+    "AppearanceConfig",
+    "AppearanceMatchResult",
     "BaselineCalibrator",
     "BaselineConfig",
     "BaselineDiffResult",
@@ -33,19 +43,23 @@ __all__ = [
     "DualKoibConfig",
     "DualKoibCoordinator",
     "DualKoibSummary",
+    "EphemeralSilhouetteMemory",
     "InMemoryVideoSource",
     "KoibMonitor",
     "MonitorConfig",
     "ReconciliationResult",
+    "SilhouetteSignature",
     "WebcamSource",
     "anonymize_frame",
     "build_full_events",
     "calculate_reconciliation",
     "compute_frame_health",
     "events_to_dataframe",
+    "extract_silhouette_signature",
     "format_activity_log_text",
     "format_log_time",
     "format_timecode",
     "generate_csv_report",
     "generate_txt_report",
+    "signature_similarity",
 ]

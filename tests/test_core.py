@@ -9,6 +9,7 @@ import av
 import numpy as np
 from ultralytics import YOLO
 
+from core.appearance import extract_silhouette_signature, signature_similarity
 from core.baseline import BaselineCalibrator, BaselineConfig
 from core.monitor import (
     Detection,
@@ -479,3 +480,86 @@ def test_activity_log_enter_exit_and_anomaly() -> None:
     ).decode("utf-8")
     assert "[ОБЩИЙ ЛОГ АКТИВНОСТИ]" in txt
     assert "кабинка 3 человек зашёл" in txt
+
+
+def _make_person_frame(
+    torso_bgr: tuple[int, int, int],
+    legs_bgr: tuple[int, int, int],
+    head_bgr: tuple[int, int, int] = (180, 190, 210),
+) -> np.ndarray:
+    frame = np.full((480, 640, 3), 230, dtype=np.uint8)
+    # Person bbox: x1=260, y1=100, x2=380, y2=420 (w=120, h=320)
+    # Top 25% head (y=100..180)
+    frame[100:180, 260:380] = head_bgr
+    # Torso (y=180..300)
+    frame[180:300, 260:380] = torso_bgr
+    # Legs (y=300..420)
+    frame[300:420, 260:380] = legs_bgr
+    return anonymize_frame(frame, pixel_width=160, silhouette_mode=False)
+
+
+def test_appearance_signature_same_vs_different_clothing_and_head_excluded() -> None:
+    blue_jacket_1 = _make_person_frame((180, 70, 20), (40, 40, 40), head_bgr=(20, 20, 20))
+    blue_jacket_diff_head = _make_person_frame(
+        (180, 70, 20), (40, 40, 40), head_bgr=(220, 240, 250)
+    )
+    red_jacket = _make_person_frame((20, 30, 200), (190, 170, 60), head_bgr=(20, 20, 20))
+
+    sig_a = extract_silhouette_signature(blue_jacket_1, 260, 100, 380, 420)
+    sig_b = extract_silhouette_signature(blue_jacket_diff_head, 260, 100, 380, 420)
+    sig_red = extract_silhouette_signature(red_jacket, 260, 100, 380, 420)
+
+    assert sig_a is not None and sig_b is not None and sig_red is not None
+    # Changing ONLY the head/face top 25% must not alter signature at all
+    assert signature_similarity(sig_a, sig_b) == 1.0
+    # Different clothing colors must drop below match threshold
+    assert signature_similarity(sig_a, sig_red) < 0.60
+
+
+def test_ephemeral_silhouette_repeat_alert_and_ttl_expiry() -> None:
+    cfg = MonitorConfig(
+        roi_x_pct=20.0,
+        roi_y_pct=15.0,
+        roi_w_pct=60.0,
+        roi_h_pct=80.0,
+        dwell_threshold_sec=15.0,
+        flicker_grace_sec=1.5,
+        enable_appearance_check=True,
+        appearance_ttl_min=1,  # 60s TTL in RAM
+        appearance_repeat_threshold=3,
+        appearance_similarity_threshold=0.78,
+        booth_label="кабинка 2",
+    )
+    monitor = KoibMonitor(config=cfg)
+    anon_blue = _make_person_frame((180, 70, 20), (40, 40, 40))
+
+    # 3 separate visits with different track_ids (simulating leaving frame and returning)
+    for idx, ts in enumerate((0.0, 5.0, 10.0), start=1):
+        det = [Detection(track_id=idx, x1=260, y1=100, x2=380, y2=420)]
+        monitor.update(
+            ts,
+            640,
+            480,
+            det,
+            mean_brightness=140.0,
+            std_dev=35.0,
+            anon_frame_bgr=anon_blue,
+        )
+        # Clear ROI between visits
+        monitor.update(ts + 2.5, 640, 480, [], mean_brightness=140.0, std_dev=35.0)
+
+    assert monitor.appearance_memory.active_cluster_count == 1
+    assert any(
+        ev.anomaly_type == "Повторный схожий силуэт у КОИБ" for ev in monitor.events
+    )
+    assert any("Повторный схожий силуэт (3-й подход" in e.message for e in monitor.activity_log)
+
+    # Advance past TTL (60s): cluster must be automatically evicted from RAM
+    monitor.update(80.0, 640, 480, [], mean_brightness=140.0, std_dev=35.0)
+    assert monitor.appearance_memory.active_cluster_count == 0
+
+    # Verify silhouette matching does not register in B/W silhouette_mode=True
+    monitor_bw = KoibMonitor(config=MonitorConfig(silhouette_mode=True))
+    det_bw = [Detection(track_id=1, x1=260, y1=100, x2=380, y2=420)]
+    monitor_bw.update(0.0, 640, 480, det_bw, 140.0, 35.0, anon_frame_bgr=anon_blue)
+    assert monitor_bw.appearance_memory.active_cluster_count == 0
