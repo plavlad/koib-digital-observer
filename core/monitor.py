@@ -7,10 +7,12 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
+from core.baseline import BaselineCalibrator, BaselineConfig, BaselineDiffResult
+
 
 @dataclass
 class MonitorConfig:
-    """Configurable ROI, anomaly thresholds, and privacy parameters."""
+    """Configurable ROI, anomaly thresholds, baseline calibration, and privacy parameters."""
 
     roi_x_pct: float = 25.0
     roi_y_pct: float = 20.0
@@ -23,6 +25,12 @@ class MonitorConfig:
     flicker_grace_sec: float = 1.5
     pixel_width: int = 160
     silhouette_mode: bool = False
+    camera_name: str = "КОИБ-1"
+    auto_calibrate_on_start: bool = True
+    calibration_duration_sec: float = 3.0
+    baseline_diff_pixel_threshold: int = 22
+    baseline_occupancy_pct: float = 8.0
+    show_diff_overlay: bool = False
 
 
 @dataclass
@@ -47,6 +55,7 @@ class AnomalyEvent:
     object_id: str
     duration_sec: float
     details: str
+    camera_name: str = "КОИБ-1"
 
 
 @dataclass
@@ -67,6 +76,17 @@ class _ActiveVisit:
     visit_start_ts: float
     last_seen_ts: float
     current_dwell_sec: float = 0.0
+    active_event: AnomalyEvent | None = None
+
+
+@dataclass
+class _BaselineEpisode:
+    """Internal occupancy episode detected by empty-scene divergence."""
+
+    start_ts: float
+    last_seen_ts: float
+    matched_by_yolo: bool = False
+    counted_untracked: bool = False
     active_event: AnomalyEvent | None = None
 
 
@@ -129,18 +149,76 @@ def calculate_reconciliation(
     )
 
 
+def _camera_hud_tag(camera_name: str) -> str:
+    """Return an ASCII-safe camera tag for OpenCV putText."""
+    mapping = {"КОИБ-1": "KOIB-1", "КОИБ-2": "KOIB-2"}
+    if camera_name in mapping:
+        return mapping[camera_name]
+    ascii_only = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in camera_name)
+    return ascii_only or "KOIB"
+
+
 @dataclass
 class KoibMonitor:
-    """Stateful KOIB ROI dwell tracker, occlusion detector, and HUD renderer."""
+    """Stateful KOIB ROI dwell tracker, baseline calibrator, occlusion detector, and HUD renderer."""
 
     config: MonitorConfig = field(default_factory=MonitorConfig)
     unique_roi_ids: set[int] = field(default_factory=set)
     events: list[AnomalyEvent] = field(default_factory=list)
+    calibrator: BaselineCalibrator = field(default_factory=BaselineCalibrator)
+    last_baseline_result: BaselineDiffResult | None = None
+    baseline_occupancy_count: int = 0
+    untracked_baseline_approaches: int = 0
+    current_baseline_dwell_sec: float = 0.0
     _visits: dict[int, _ActiveVisit] = field(default_factory=dict)
+    _baseline_episode: _BaselineEpisode | None = None
     _occlusion_start_ts: float | None = None
     _active_occlusion_event: AnomalyEvent | None = None
     is_currently_occluded: bool = False
     last_timestamp_sec: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.sync_calibrator_config()
+
+    @property
+    def total_approaches(self) -> int:
+        """Total unique approaches combining YOLO tracks and unmatched baseline occupancy."""
+        return len(self.unique_roi_ids) + self.untracked_baseline_approaches
+
+    def sync_calibrator_config(self) -> None:
+        """Keep BaselineCalibrator settings synchronized with MonitorConfig."""
+        self.calibrator.config = BaselineConfig(
+            calibration_duration_sec=self.config.calibration_duration_sec,
+            min_calibration_frames=self.calibrator.config.min_calibration_frames,
+            max_calibration_frames=self.calibrator.config.max_calibration_frames,
+            diff_pixel_threshold=self.config.baseline_diff_pixel_threshold,
+            occupancy_threshold_pct=self.config.baseline_occupancy_pct,
+            work_width=self.calibrator.config.work_width,
+            work_height=self.calibrator.config.work_height,
+        )
+
+    def start_calibration(self) -> None:
+        """Initiate empty-scene ('zero') calibration and reset active baseline episode."""
+        self.sync_calibrator_config()
+        self.calibrator.start_calibration()
+        self.last_baseline_result = None
+        self._baseline_episode = None
+        self.current_baseline_dwell_sec = 0.0
+
+    def evaluate_baseline(
+        self, frame_bgr: np.ndarray, timestamp_sec: float
+    ) -> BaselineDiffResult:
+        """Process a frame against the stabilized empty-scene baseline."""
+        self.sync_calibrator_config()
+        roi_pct = (
+            self.config.roi_x_pct,
+            self.config.roi_y_pct,
+            self.config.roi_w_pct,
+            self.config.roi_h_pct,
+        )
+        result = self.calibrator.process_frame(frame_bgr, timestamp_sec, roi_pct)
+        self.last_baseline_result = result
+        return result
 
     def get_roi_rect(self, frame_w: int, frame_h: int) -> tuple[int, int, int, int]:
         """Convert percentage ROI coordinates into clamped pixel (x1, y1, x2, y2)."""
@@ -163,6 +241,77 @@ class KoibMonitor:
         rx1, ry1, rx2, ry2 = roi
         return rx1 <= cx <= rx2 and ry1 <= cy <= ry2
 
+    def _update_baseline_occupancy(
+        self,
+        timestamp_sec: float,
+        baseline_result: BaselineDiffResult | None,
+        has_yolo_in_roi: bool,
+    ) -> None:
+        if baseline_result is None or not baseline_result.is_calibrated:
+            self.current_baseline_dwell_sec = 0.0
+            return
+
+        if baseline_result.is_occupied:
+            if (
+                self._baseline_episode is None
+                or (timestamp_sec - self._baseline_episode.last_seen_ts)
+                > self.config.flicker_grace_sec
+            ):
+                self._baseline_episode = _BaselineEpisode(
+                    start_ts=timestamp_sec,
+                    last_seen_ts=timestamp_sec,
+                    matched_by_yolo=has_yolo_in_roi,
+                )
+                self.baseline_occupancy_count += 1
+            else:
+                self._baseline_episode.last_seen_ts = timestamp_sec
+                if has_yolo_in_roi:
+                    self._baseline_episode.matched_by_yolo = True
+
+            dwell = max(0.0, timestamp_sec - self._baseline_episode.start_ts)
+            self.current_baseline_dwell_sec = dwell
+
+            if (
+                not self._baseline_episode.matched_by_yolo
+                and not self._baseline_episode.counted_untracked
+                and dwell >= 0.5
+            ):
+                self.untracked_baseline_approaches += 1
+                self._baseline_episode.counted_untracked = True
+
+            if (
+                not self._baseline_episode.matched_by_yolo
+                and dwell >= self.config.dwell_threshold_sec
+            ):
+                details = (
+                    f"Отклонение от пустой сцены {baseline_result.roi_diff_pct:.1f}% "
+                    f"превысило порог {self.config.dwell_threshold_sec:.0f} с"
+                )
+                if self._baseline_episode.active_event is None:
+                    event = AnomalyEvent(
+                        timecode=format_timecode(self._baseline_episode.start_ts),
+                        timestamp_sec=self._baseline_episode.start_ts,
+                        anomaly_type="Подозрение на вброс / затянувшийся подход",
+                        object_id="ФОН-ЗОНА",
+                        duration_sec=round(dwell, 1),
+                        details=details,
+                        camera_name=self.config.camera_name,
+                    )
+                    self.events.append(event)
+                    self._baseline_episode.active_event = event
+                else:
+                    self._baseline_episode.active_event.duration_sec = round(dwell, 1)
+                    self._baseline_episode.active_event.details = details
+        else:
+            if (
+                self._baseline_episode is not None
+                and (timestamp_sec - self._baseline_episode.last_seen_ts)
+                > self.config.flicker_grace_sec
+            ):
+                self._baseline_episode = None
+            if self._baseline_episode is None:
+                self.current_baseline_dwell_sec = 0.0
+
     def update(
         self,
         timestamp_sec: float,
@@ -171,9 +320,19 @@ class KoibMonitor:
         detections: list[Detection],
         mean_brightness: float,
         std_dev: float,
+        baseline_result: BaselineDiffResult | None = None,
     ) -> dict[int, float]:
         """Update dwell timers, Anomaly 1 (prolonged dwell), and Anomaly 2 (occlusion)."""
         self.last_timestamp_sec = max(self.last_timestamp_sec, float(timestamp_sec))
+        if baseline_result is not None:
+            self.last_baseline_result = baseline_result
+
+        # Do not count people or anomalies while calibrating the empty scene
+        if baseline_result is not None and baseline_result.is_calibrating:
+            self._visits.clear()
+            self.current_baseline_dwell_sec = 0.0
+            return {}
+
         roi = self.get_roi_rect(frame_w, frame_h)
         active_dwells: dict[int, float] = {}
 
@@ -211,13 +370,13 @@ class KoibMonitor:
                             f"Пребывание в зоне КОИБ превысило порог "
                             f"{self.config.dwell_threshold_sec:.0f} с"
                         ),
+                        camera_name=self.config.camera_name,
                     )
                     self.events.append(event)
                     visit.active_event = event
                 else:
                     visit.active_event.duration_sec = round(visit.current_dwell_sec, 1)
 
-        # Clean up stale visits that left the ROI past the flicker grace period
         stale_ids = [
             tid
             for tid, visit in self._visits.items()
@@ -225,6 +384,13 @@ class KoibMonitor:
         ]
         for tid in stale_ids:
             del self._visits[tid]
+
+        # Empty-scene divergence fallback occupancy & prolonged-dwell detection
+        self._update_baseline_occupancy(
+            timestamp_sec=timestamp_sec,
+            baseline_result=baseline_result,
+            has_yolo_in_roi=len(active_dwells) > 0,
+        )
 
         # Anomaly 2: Camera view occlusion (brightness drop or flat image variance)
         occluded_now = (
@@ -249,6 +415,7 @@ class KoibMonitor:
                         object_id="КАМЕРА",
                         duration_sec=round(occ_duration, 1),
                         details=details,
+                        camera_name=self.config.camera_name,
                     )
                     self.events.append(event)
                     self._active_occlusion_event = event
@@ -269,16 +436,41 @@ class KoibMonitor:
         active_dwells: dict[int, float],
         timestamp_sec: float,
     ) -> np.ndarray:
-        """Render semi-transparent KOIB ROI, bounding boxes, IDs, dwell timers, and alerts."""
+        """Render semi-transparent KOIB ROI, baseline diff mask, bounding boxes, IDs, and HUD."""
         canvas = frame_bgr.copy()
         h, w = canvas.shape[:2]
         rx1, ry1, rx2, ry2 = self.get_roi_rect(w, h)
+        baseline = self.last_baseline_result
+
+        # Optional divergence highlight mask against stabilized empty baseline
+        if (
+            self.config.show_diff_overlay
+            and baseline is not None
+            and baseline.diff_mask_roi is not None
+        ):
+            mask_full = cv2.resize(
+                baseline.diff_mask_roi, (w, h), interpolation=cv2.INTER_NEAREST
+            )
+            changed_idx = mask_full > 0
+            if np.any(changed_idx):
+                tint = canvas.copy()
+                tint[changed_idx] = (255, 0, 220)
+                cv2.addWeighted(tint, 0.35, canvas, 0.65, 0, canvas)
 
         has_dwell_alert = any(
             dwell >= self.config.dwell_threshold_sec for dwell in active_dwells.values()
+        ) or (
+            self._baseline_episode is not None
+            and not self._baseline_episode.matched_by_yolo
+            and self.current_baseline_dwell_sec >= self.config.dwell_threshold_sec
         )
         alert_active = has_dwell_alert or self.is_currently_occluded
-        roi_color = (0, 0, 255) if alert_active else (46, 204, 113)
+        if alert_active:
+            roi_color = (0, 0, 255)
+        elif baseline is not None and baseline.is_occupied:
+            roi_color = (0, 200, 255)
+        else:
+            roi_color = (46, 204, 113)
 
         # Semi-transparent ROI fill
         overlay = canvas.copy()
@@ -286,12 +478,18 @@ class KoibMonitor:
         cv2.addWeighted(overlay, 0.22, canvas, 0.78, 0, canvas)
         cv2.rectangle(canvas, (rx1, ry1), (rx2, ry2), roi_color, 2)
 
+        cam_tag = _camera_hud_tag(self.config.camera_name)
+        roi_label = f"ROI: {cam_tag}"
+        if baseline is not None and baseline.is_calibrated:
+            occ_state = "OCCUPIED" if baseline.is_occupied else "EMPTY"
+            roi_label += f" | DIFF:{baseline.roi_diff_pct:.1f}% [{occ_state}]"
+
         cv2.putText(
             canvas,
-            "ROI: KOIB",
-            (rx1 + 8, max(22, ry1 + 24)),
+            roi_label,
+            (rx1 + 8, max(52, ry1 + 24)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
+            0.55,
             roi_color,
             2,
             cv2.LINE_AA,
@@ -344,27 +542,42 @@ class KoibMonitor:
             if self.config.silhouette_mode
             else f"{self.config.pixel_width}px RAM-ONLY"
         )
-        hud_text = f"TC: {format_timecode(timestamp_sec)} | PRIVACY: {privacy_tag}"
+        hud_text = (
+            f"{cam_tag} | TC: {format_timecode(timestamp_sec)} | PRIVACY: {privacy_tag}"
+        )
         cv2.rectangle(canvas, (0, 0), (w, 30), (18, 22, 28), -1)
         cv2.putText(
             canvas,
             hud_text,
             (10, 21),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
+            0.52,
             (235, 240, 245),
             1,
             cv2.LINE_AA,
         )
 
-        if self.is_currently_occluded:
+        if baseline is not None and baseline.is_calibrating:
+            pct = int(round(baseline.calibration_progress * 100))
+            cv2.rectangle(canvas, (0, 32), (w, 66), (180, 110, 0), -1)
+            cv2.putText(
+                canvas,
+                f"CALIBRATING ZERO SCENE: {pct}% (KEEP EMPTY)",
+                (10, 55),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.60,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        elif self.is_currently_occluded:
             cv2.rectangle(canvas, (0, 32), (w, 66), (0, 0, 200), -1)
             cv2.putText(
                 canvas,
                 "ALERT: CAMERA OCCLUDED / LOW VISIBILITY",
                 (10, 55),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
+                0.62,
                 (255, 255, 255),
                 2,
                 cv2.LINE_AA,

@@ -9,6 +9,7 @@ import av
 import numpy as np
 from ultralytics import YOLO
 
+from core.baseline import BaselineCalibrator, BaselineConfig
 from core.monitor import (
     Detection,
     KoibMonitor,
@@ -16,8 +17,9 @@ from core.monitor import (
     calculate_reconciliation,
     format_timecode,
 )
+from core.multi_camera import DualKoibConfig, DualKoibCoordinator
 from core.privacy import anonymize_frame, compute_frame_health
-from core.report import generate_csv_report, generate_txt_report
+from core.report import events_to_dataframe, generate_csv_report, generate_txt_report
 from core.video_source import InMemoryVideoSource
 
 
@@ -219,3 +221,162 @@ def test_run_launcher_and_lazy_av_import() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_baseline_calibrator_empty_vs_occupied() -> None:
+    cfg = BaselineConfig(
+        calibration_duration_sec=1.0,
+        min_calibration_frames=5,
+        diff_pixel_threshold=20,
+        occupancy_threshold_pct=8.0,
+    )
+    cal = BaselineCalibrator(config=cfg)
+    cal.start_calibration()
+
+    rng = np.random.default_rng(7)
+    base_bg = np.full((240, 320, 3), 120, dtype=np.uint8)
+    roi = (20.0, 20.0, 60.0, 60.0)
+
+    for i in range(6):
+        noisy_bg = np.clip(
+            base_bg.astype(np.int16) + rng.integers(-2, 3, size=base_bg.shape), 0, 255
+        ).astype(np.uint8)
+        res = cal.process_frame(noisy_bg, timestamp_sec=i * 0.25, roi_pct=roi)
+
+    assert cal.is_calibrated
+    assert res.is_calibrated
+    assert not res.is_calibrating
+
+    # Empty scene matches zero baseline closely
+    empty_res = cal.process_frame(base_bg, timestamp_sec=2.0, roi_pct=roi)
+    assert empty_res.roi_diff_pct < 2.0
+    assert not empty_res.is_occupied
+
+    # Person / object inside ROI causes sharp divergence from zero baseline
+    occupied = base_bg.copy()
+    occupied[80:200, 100:220] = 20
+    occ_res = cal.process_frame(occupied, timestamp_sec=2.5, roi_pct=roi)
+    assert occ_res.roi_diff_pct > 25.0
+    assert occ_res.is_occupied
+    assert occ_res.diff_mask_roi is not None
+    assert np.count_nonzero(occ_res.diff_mask_roi) > 0
+
+
+def test_monitor_baseline_fallback_and_no_double_count() -> None:
+    cfg = MonitorConfig(
+        roi_x_pct=20.0,
+        roi_y_pct=20.0,
+        roi_w_pct=60.0,
+        roi_h_pct=60.0,
+        dwell_threshold_sec=5.0,
+        calibration_duration_sec=1.0,
+        baseline_diff_pixel_threshold=20,
+        baseline_occupancy_pct=8.0,
+    )
+    monitor = KoibMonitor(config=cfg)
+    monitor.calibrator.config.min_calibration_frames = 3
+    monitor.start_calibration()
+
+    bg = np.full((240, 320, 3), 140, dtype=np.uint8)
+    for t in (0.0, 0.5, 1.0):
+        b_res = monitor.evaluate_baseline(bg, t)
+        monitor.update(t, 320, 240, [], 140.0, 20.0, baseline_result=b_res)
+
+    assert monitor.calibrator.is_calibrated
+    assert monitor.total_approaches == 0
+
+    # Episode 1: YOLO misses silhouette (detections=[]), baseline catches presence & Anomaly 1
+    occ_frame = bg.copy()
+    occ_frame[70:180, 90:230] = 30
+    for t in range(2, 9):
+        b_res = monitor.evaluate_baseline(occ_frame, float(t))
+        monitor.update(float(t), 320, 240, [], 120.0, 35.0, baseline_result=b_res)
+
+    assert monitor.untracked_baseline_approaches == 1
+    assert monitor.total_approaches == 1
+    assert len(monitor.events) == 1
+    assert monitor.events[0].object_id == "ФОН-ЗОНА"
+
+    # Empty gap resets baseline episode
+    for t in (11.0, 12.0):
+        b_res = monitor.evaluate_baseline(bg, t)
+        monitor.update(t, 320, 240, [], 140.0, 20.0, baseline_result=b_res)
+
+    # Episode 2: Both YOLO ID 12 and baseline detect same person -> counted once (no double count)
+    det_yolo = [Detection(track_id=12, x1=100, y1=80, x2=200, y2=180)]
+    for t in (13.0, 14.0, 15.0):
+        b_res = monitor.evaluate_baseline(occ_frame, t)
+        monitor.update(t, 320, 240, det_yolo, 120.0, 35.0, baseline_result=b_res)
+
+    assert monitor.unique_roi_ids == {12}
+    assert monitor.untracked_baseline_approaches == 1
+    assert monitor.total_approaches == 2
+
+
+def test_dual_koib_coordinator_two_koibs_and_dual_angle() -> None:
+    # Mode 1: two_koibs (КОИБ-1 + КОИБ-2)
+    m1 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-1"))
+    m2 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-2"))
+    m1.unique_roi_ids = {1, 2, 3, 4, 5, 6, 7, 8, 9}
+    m2.unique_roi_ids = {10}
+    m1.is_currently_occluded = True
+    m2.is_currently_occluded = True
+
+    coord = DualKoibCoordinator(config=DualKoibConfig(link_mode="two_koibs"))
+    summary = coord.evaluate(12.0, m1, m2, {}, {})
+    assert summary.combined_approaches == 10
+    assert summary.both_occluded
+    assert summary.link_status_level == "critical"
+    anomaly_types = {ev.anomaly_type for ev in coord.events}
+    assert "Синхронное перекрытие обеих камер КОИБ" in anomaly_types
+    assert "Дисбаланс нагрузки между КОИБ-1 и КОИБ-2" in anomaly_types
+
+    # Mode 2: dual_angle (cross-verification of one KOIB)
+    a1 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-1"))
+    a2 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-2"))
+    a1.unique_roi_ids = {1, 2, 3}
+    a2.unique_roi_ids = {1, 2, 3}
+    coord_angle = DualKoibCoordinator(
+        config=DualKoibConfig(link_mode="dual_angle", angle_mismatch_duration_sec=4.0)
+    )
+    ok_sum = coord_angle.evaluate(1.0, a1, a2, {1: 1.0}, {1: 1.0})
+    assert ok_sum.cross_confirmed_occupied
+    assert ok_sum.combined_approaches == 3
+
+    coord_angle.evaluate(2.0, a1, a2, {1: 2.0}, {})
+    warn_sum = coord_angle.evaluate(7.0, a1, a2, {1: 7.0}, {})
+    assert warn_sum.link_status_level == "warning"
+    assert any(
+        ev.anomaly_type == "Рассинхронизация камер одного КОИБ"
+        for ev in coord_angle.events
+    )
+
+
+def test_report_includes_camera_column_and_dual_metadata() -> None:
+    m1 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-1"))
+    m2 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-2"))
+    coord = DualKoibCoordinator()
+    m1.is_currently_occluded = True
+    m2.is_currently_occluded = True
+    coord.evaluate(5.0, m1, m2, {}, {})
+
+    df = events_to_dataframe(coord.merged_events(m1, m2))
+    assert "Камера" in df.columns
+    assert df.iloc[0]["Камера"] == "СВЯЗКА КОИБ-1+2"
+
+    rec = calculate_reconciliation(10, 10, 1)
+    summary = {
+        "source_name": "КОИБ-1 + КОИБ-2",
+        "camera_mode": "2 камеры (два КОИБа)",
+        "calibration_status": "Откалибровано",
+        "approaches": 10,
+        "approaches_cam1": 5,
+        "approaches_cam2": 5,
+        "link_status": "Штатная связка",
+        "protocol_ballots": 10,
+        "ballots_per_voter": 1,
+        "last_timecode": "00:00:05",
+    }
+    txt = generate_txt_report(summary, coord.merged_events(m1, m2), rec).decode("utf-8")
+    assert "КОИБ-1=5, КОИБ-2=5" in txt
+    assert "Синхронное перекрытие обеих камер КОИБ" in txt

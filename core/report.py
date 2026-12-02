@@ -11,6 +11,7 @@ from core.monitor import AnomalyEvent, ReconciliationResult
 
 REPORT_COLUMNS = [
     "Таймкод",
+    "Камера",
     "Тип аномалии",
     "Объект",
     "Длительность (с)",
@@ -38,6 +39,7 @@ def build_full_events(
                     f"ожидалось избирателей={reconciliation.expected_voters:.1f}, "
                     f"зафиксировано подходов={reconciliation.observed_approaches}"
                 ),
+                camera_name="ПРОТОКОЛ КОИБ",
             )
         )
     return combined
@@ -51,6 +53,7 @@ def events_to_dataframe(events: list[AnomalyEvent]) -> pd.DataFrame:
     rows = [
         {
             "Таймкод": ev.timecode,
+            "Камера": ev.camera_name,
             "Тип аномалии": ev.anomaly_type,
             "Объект": ev.object_id,
             "Длительность (с)": ev.duration_sec,
@@ -79,7 +82,18 @@ def generate_csv_report(
     buf.write(
         "# Режим приватности: Privacy by Design (только ОЗУ, без сохранения кадров и ПДн)\n"
     )
+    if summary.get("camera_mode"):
+        buf.write(f"# Режим камер: {summary['camera_mode']}\n")
+    if summary.get("calibration_status"):
+        buf.write(f"# Калибровка пустой сцены: {summary['calibration_status']}\n")
     buf.write(f"# Всего подходов к КОИБ: {summary.get('approaches', 0)}\n")
+    if "approaches_cam1" in summary and "approaches_cam2" in summary:
+        buf.write(
+            f"# Подходы по камерам: КОИБ-1={summary['approaches_cam1']}, "
+            f"КОИБ-2={summary['approaches_cam2']}\n"
+        )
+    if summary.get("link_status"):
+        buf.write(f"# Статус связки камер: {summary['link_status']}\n")
     buf.write(f"# Зафиксировано аномалий: {len(full_events)}\n")
     buf.write(f"# Бюллетеней по протоколу КОИБ: {summary.get('protocol_ballots', 0)}\n")
     buf.write(f"# Бюллетеней на 1 избирателя: {summary.get('ballots_per_voter', 1)}\n")
@@ -106,29 +120,48 @@ def generate_txt_report(
         "====================================================================",
         f"Дата и время формирования: {generated_at}",
         f"Источник видеопотока:      {summary.get('source_name', 'Не указан')}",
-        f"Длительность анализа:      {last_tc}",
-        "",
-        "[ГАРАНТИЯ ПРИВАТНОСТИ]",
-        "- Все видеокадры обрабатывались исключительно в ОЗУ с даунскейлингом.",
-        "- Биометрические данные, лица, скриншоты и видеофайлы на диск не сохранялись.",
-        "",
-        "[ИТОГОВАЯ СТАТИСТИКА]",
-        f"- Уникальных подходов к зоне КОИБ: {summary.get('approaches', 0)}",
-        f"- Бюллетеней по протоколу КОИБ:    {summary.get('protocol_ballots', 0)}",
-        f"- Бюллетеней на 1 избирателя:      {summary.get('ballots_per_voter', 1)}",
-        f"- Расчётная явка (избирателей):    {reconciliation.expected_voters:.1f}",
-        f"- Статус сверки явки:              {reconciliation.status_label}",
-        f"- Всего зафиксировано аномалий:    {len(full_events)}",
-        "",
-        "[ЖУРНАЛ ОБЕЗЛИЧЕННЫХ АНОМАЛИЙ]",
     ]
+    if summary.get("camera_mode"):
+        lines.append(f"Режим камер:               {summary['camera_mode']}")
+    if summary.get("calibration_status"):
+        lines.append(f"Калибровка «ноль»:         {summary['calibration_status']}")
+    lines.extend(
+        [
+            f"Длительность анализа:      {last_tc}",
+            "",
+            "[ГАРАНТИЯ ПРИВАТНОСТИ]",
+            "- Все видеокадры обрабатывались исключительно в ОЗУ с даунскейлингом.",
+            "- Биометрические данные, лица, скриншоты и видеофайлы на диск не сохранялись.",
+            "",
+            "[ИТОГОВАЯ СТАТИСТИКА]",
+            f"- Уникальных подходов к зоне КОИБ: {summary.get('approaches', 0)}",
+        ]
+    )
+    if "approaches_cam1" in summary and "approaches_cam2" in summary:
+        lines.append(
+            f"- Подходы по камерам:              КОИБ-1={summary['approaches_cam1']}, "
+            f"КОИБ-2={summary['approaches_cam2']}"
+        )
+    if summary.get("link_status"):
+        lines.append(f"- Статус связки камер:             {summary['link_status']}")
+    lines.extend(
+        [
+            f"- Бюллетеней по протоколу КОИБ:    {summary.get('protocol_ballots', 0)}",
+            f"- Бюллетеней на 1 избирателя:      {summary.get('ballots_per_voter', 1)}",
+            f"- Расчётная явка (избирателей):    {reconciliation.expected_voters:.1f}",
+            f"- Статус сверки явки:              {reconciliation.status_label}",
+            f"- Всего зафиксировано аномалий:    {len(full_events)}",
+            "",
+            "[ЖУРНАЛ ОБЕЗЛИЧЕННЫХ АНОМАЛИЙ]",
+        ]
+    )
 
     if not full_events:
         lines.append("Аномалии за период наблюдения не зафиксированы.")
     else:
         for idx, ev in enumerate(full_events, start=1):
             lines.append(
-                f"{idx}. [{ev.timecode}] {ev.anomaly_type} | "
+                f"{idx}. [{ev.timecode}] ({ev.camera_name}) {ev.anomaly_type} | "
                 f"Объект: {ev.object_id} | Длительность: {ev.duration_sec:.1f} с | "
                 f"{ev.details}"
             )
