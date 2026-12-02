@@ -563,3 +563,14 @@ def test_ephemeral_silhouette_repeat_alert_and_ttl_expiry() -> None:
     det_bw = [Detection(track_id=1, x1=260, y1=100, x2=380, y2=420)]
     monitor_bw.update(0.0, 640, 480, det_bw, 140.0, 35.0, anon_frame_bgr=anon_blue)
     assert monitor_bw.appearance_memory.active_cluster_count == 0
+
+
+def test_streamlit_app_renders_cleanly() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(app_path, default_timeout=30)
+    at.run()
+    assert not at.exception
+    assert len(at.title) == 1
+    assert "Цифровой наблюдатель КОИБ" in at.title[0].value

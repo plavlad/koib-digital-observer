@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>Цифровой наблюдатель КОИБ</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script src="./vendor/ort.min.js"></script>
+  </head>
+  <body>
+    <header class="app-header">
+      <div>
+        <h1>Цифровой наблюдатель КОИБ</h1>
+        <p class="subtitle">Privacy by Design · Офлайн-анализ в ОЗУ</p>
+      </div>
+      <div class="header-actions">
+        <span id="statusBadge" class="badge badge-idle">Ожидание</span>
+        <button id="themeToggleBtn" class="icon-btn" type="button" title="Сменить тему">
+          Тема
+        </button>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- TAB 1: MONITOR -->
+      <section id="tab-monitor" class="tab-panel active">
+        <div class="controls-row">
+          <button id="startBtn" class="btn btn-primary" type="button">Запустить</button>
+          <button id="stopBtn" class="btn btn-secondary" type="button">Стоп</button>
+          <button id="calibrateBtn" class="btn btn-secondary" type="button">Калибр. 0</button>
+          <button id="resetBtn" class="btn btn-ghost" type="button">Сброс</button>
+        </div>
+
+        <div class="video-card">
+          <canvas id="previewCanvas" width="640" height="480"></canvas>
+          <video id="hiddenVideo" playsinline muted class="hidden"></video>
+          <p id="videoPlaceholder" class="video-hint">
+            Нажмите «Запустить». Оставьте зону пустой на первые секунды для калибровки «нуля».
+          </p>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Подходы</span>
+            <strong id="kpiApproaches" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Аномалии</span>
+            <strong id="kpiAnomalies" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Откл. от нуля</span>
+            <strong id="kpiDiff" class="kpi-value">—</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Явка (протокол)</span>
+            <strong id="kpiExpected" class="kpi-value">0.0</strong>
+          </div>
+        </div>
+
+        <div id="linkBanner" class="alert alert-info hidden"></div>
+        <div id="reconcileBanner" class="alert alert-info">
+          Сверка явки: ожидание данных
+        </div>
+        <div id="errorBanner" class="alert alert-error hidden"></div>
+      </section>
+
+      <!-- TAB 2: SETTINGS -->
+      <section id="tab-settings" class="tab-panel">
+        <details open class="card">
+          <summary>Камера и режим КОИБ</summary>
+          <div class="field">
+            <label for="sourceMode">Источник видео</label>
+            <select id="sourceMode">
+              <option value="env" selected>Основная (тыльная) камера</option>
+              <option value="user">Фронтальная камера</option>
+              <option value="file">Видеофайл из памяти устройства</option>
+            </select>
+          </div>
+          <div id="filePickerWrap" class="field hidden">
+            <label for="videoFileInput">Выберите видеофайл (.mp4 / .mov / .webm)</label>
+            <input id="videoFileInput" type="file" accept="video/*" />
+          </div>
+          <div class="field">
+            <label for="camMode">Конфигурация зон</label>
+            <select id="camMode">
+              <option value="single" selected>1 зона (КОИБ-1)</option>
+              <option value="dual_two_koibs">2 зоны (связка КОИБ-1 + КОИБ-2)</option>
+              <option value="dual_angle">2 зоны (кросс-проверка одного КОИБ)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="booth1Label">Название кабинки КОИБ-1</label>
+            <input id="booth1Label" type="text" value="кабинка 1" />
+          </div>
+          <div id="booth2Wrap" class="field hidden">
+            <label for="booth2Label">Название кабинки КОИБ-2</label>
+            <input id="booth2Label" type="text" value="кабинка 2" />
+          </div>
+        </details>
+
+        <details class="card">
+          <summary>Приватность (Privacy by Design)</summary>
+          <div class="field">
+            <label for="pixelWidth">
+              Ширина пикселизации: <span id="pixelWidthVal">160</span> px
+            </label>
+            <input id="pixelWidth" type="range" min="64" max="200" step="16" value="160" />
+          </div>
+          <label class="toggle-row">
+            <span>Только силуэты / ЧБ</span>
+            <input id="silhouetteMode" type="checkbox" />
+          </label>
+        </details>
+
+        <details class="card">
+          <summary>Зоны КОИБ (ROI, % от кадра)</summary>
+          <p class="field-caption">Зона КОИБ-1</p>
+          <div class="grid-2">
+            <div class="field">
+              <label for="roi1X">X: <span id="roi1XVal">25</span>%</label>
+              <input id="roi1X" type="range" min="0" max="90" value="25" />
+            </div>
+            <div class="field">
+              <label for="roi1Y">Y: <span id="roi1YVal">20</span>%</label>
+              <input id="roi1Y" type="range" min="0" max="90" value="20" />
+            </div>
+            <div class="field">
+              <label for="roi1W">Ширина: <span id="roi1WVal">50</span>%</label>
+              <input id="roi1W" type="range" min="10" max="100" value="50" />
+            </div>
+            <div class="field">
+              <label for="roi1H">Высота: <span id="roi1HVal">65</span>%</label>
+              <input id="roi1H" type="range" min="10" max="100" value="65" />
+            </div>
+          </div>
+          <div id="roi2Wrap" class="hidden">
+            <p class="field-caption">Зона КОИБ-2</p>
+            <div class="grid-2">
+              <div class="field">
+                <label for="roi2X">X: <span id="roi2XVal">53</span>%</label>
+                <input id="roi2X" type="range" min="0" max="90" value="53" />
+              </div>
+              <div class="field">
+                <label for="roi2Y">Y: <span id="roi2YVal">20</span>%</label>
+                <input id="roi2Y" type="range" min="0" max="90" value="20" />
+              </div>
+              <div class="field">
+                <label for="roi2W">Ширина: <span id="roi2WVal">42</span>%</label>
+                <input id="roi2W" type="range" min="10" max="100" value="42" />
+              </div>
+              <div class="field">
+                <label for="roi2H">Высота: <span id="roi2HVal">65</span>%</label>
+                <input id="roi2H" type="range" min="10" max="100" value="65" />
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="card">
+          <summary>Калибровка «нуля» и освещение</summary>
+          <label class="toggle-row">
+            <span>Автокалибровка при старте</span>
+            <input id="autoCalibrate" type="checkbox" checked />
+          </label>
+          <div class="field">
+            <label for="calibDuration">
+              Длительность калибровки: <span id="calibDurationVal">3.0</span> с
+            </label>
+            <input id="calibDuration" type="range" min="1.5" max="10" step="0.5" value="3.0" />
+          </div>
+          <div class="field">
+            <label for="baselineOccPct">
+              Порог расхождения с нулём: <span id="baselineOccPctVal">8</span>%
+            </label>
+            <input id="baselineOccPct" type="range" min="2" max="40" step="1" value="8" />
+          </div>
+          <div class="field">
+            <label for="baselinePxThresh">
+              Чувствительность Δ яркости: <span id="baselinePxThreshVal">22</span>
+            </label>
+            <input id="baselinePxThresh" type="range" min="10" max="60" step="2" value="22" />
+          </div>
+          <label class="toggle-row">
+            <span>Игнорировать изменение света</span>
+            <input id="ignoreLighting" type="checkbox" checked />
+          </label>
+          <label class="toggle-row">
+            <span>Показать маску отклонения</span>
+            <input id="showDiffOverlay" type="checkbox" />
+          </label>
+        </details>
+
+        <details class="card">
+          <summary>ИИ-детекция, аномалии и силуэт</summary>
+          <label class="toggle-row">
+            <span>Нейросеть YOLOv8n (офлайн ONNX)</span>
+            <input id="useYolo" type="checkbox" checked />
+          </label>
+          <div class="field">
+            <label for="yoloConf">
+              Порог уверенности YOLO: <span id="yoloConfVal">0.35</span>
+            </label>
+            <input id="yoloConf" type="range" min="0.15" max="0.85" step="0.05" value="0.35" />
+          </div>
+          <div class="field">
+            <label for="dwellThreshold">
+              Аномалия 1 (задержка у КОИБ): <span id="dwellThresholdVal">15</span> с
+            </label>
+            <input id="dwellThreshold" type="range" min="3" max="60" step="1" value="15" />
+          </div>
+          <div class="field">
+            <label for="occDuration">
+              Аномалия 2 (перекрытие камеры): <span id="occDurationVal">3.0</span> с
+            </label>
+            <input id="occDuration" type="range" min="1" max="15" step="0.5" value="3.0" />
+          </div>
+          <div class="field">
+            <label for="brightThresh">
+              Мин. яркость: <span id="brightThreshVal">25</span>
+            </label>
+            <input id="brightThresh" type="range" min="5" max="80" step="1" value="25" />
+          </div>
+          <div class="field">
+            <label for="stdThresh">
+              Мин. СКО контраста: <span id="stdThreshVal">12</span>
+            </label>
+            <input id="stdThresh" type="range" min="2" max="40" step="1" value="12" />
+          </div>
+          <label class="toggle-row">
+            <span>Повторный силуэт одежды/роста (ОЗУ)</span>
+            <input id="enableAppearance" type="checkbox" checked />
+          </label>
+          <div class="field">
+            <label for="repeatThreshold">
+              Порог повторов силуэта: <span id="repeatThresholdVal">3</span> раза
+            </label>
+            <input id="repeatThreshold" type="range" min="2" max="6" step="1" value="3" />
+          </div>
+          <div class="field">
+            <label for="appearanceTtl">
+              TTL силуэта в ОЗУ: <span id="appearanceTtlVal">10</span> мин
+            </label>
+            <input id="appearanceTtl" type="range" min="1" max="30" step="1" value="10" />
+          </div>
+          <div class="field">
+            <label for="appearanceSim">
+              Сходство силуэта: <span id="appearanceSimVal">0.78</span>
+            </label>
+            <input id="appearanceSim" type="range" min="0.60" max="0.95" step="0.02" value="0.78" />
+          </div>
+        </details>
+
+        <details open class="card">
+          <summary>Сверка явки (протокол КОИБ)</summary>
+          <div class="grid-2">
+            <div class="field">
+              <label for="protocolBallots">Бюллетеней по КОИБ</label>
+              <input id="protocolBallots" type="number" min="0" step="1" value="0" />
+            </div>
+            <div class="field">
+              <label for="ballotsPerVoter">На 1 избирателя</label>
+              <input id="ballotsPerVoter" type="number" min="1" step="1" value="1" />
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- TAB 3: LOGS & EXPORT -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="card">
+          <h2>Экспорт обезличенных актов</h2>
+          <p class="subtitle">Только таймкоды, типы аномалий и статистика — без кадров и ПДн.</p>
+          <div class="controls-row">
+            <button id="exportCsvBtn" class="btn btn-primary" type="button">Акт .csv</button>
+            <button id="exportTxtBtn" class="btn btn-secondary" type="button">Акт .txt</button>
+            <button id="exportLogBtn" class="btn btn-secondary" type="button">Лог .txt</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Журнал аномалий</h2>
+          <div id="anomalyList" class="anomaly-list">
+            <p class="subtitle">Аномалии пока не зафиксированы.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Общий лог активности</h2>
+          <pre id="activityLogView" class="log-box">События входа/выхода пока не зафиксированы.</pre>
+        </div>
+      </section>
+    </main>
+
+    <nav class="bottom-nav" aria-label="Разделы приложения">
+      <button class="nav-btn active" data-tab="monitor" type="button">Монитор</button>
+      <button class="nav-btn" data-tab="settings" type="button">Настройки</button>
+      <button class="nav-btn" data-tab="logs" type="button">Журнал и акт</button>
+    </nav>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

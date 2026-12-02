@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 
 import cv2
@@ -30,7 +31,7 @@ from core.video_source import InMemoryVideoSource, WebcamSource
 
 st.set_page_config(
     page_title="Цифровой наблюдатель КОИБ",
-    page_icon="🛡️",
+    page_icon=":material/shield:",
     layout="wide",
 )
 
@@ -39,7 +40,8 @@ st.set_page_config(
 def load_yolo_model(slot: str = "cam1") -> YOLO:
     """Load an independent YOLOv8n instance per camera slot for separate tracker state."""
     _ = slot
-    return YOLO("yolov8n.pt")
+    model_path = os.environ.get("KOIB_MODEL_PATH", "yolov8n.pt")
+    return YOLO(model_path)
 
 
 def reset_tracker_state(model: YOLO) -> None:
@@ -113,7 +115,7 @@ def _baseline_status_text(monitor: KoibMonitor) -> str:
     if res.is_calibrating:
         return f"Калибровка {int(round(res.calibration_progress * 100))}%"
     if res.is_calibrated:
-        state = "занята" if res.is_occupied else "пусто"
+        state = "объект" if res.is_occupied else "пусто"
         return f"Δ {res.roi_diff_pct:.1f}% ({state})"
     return "Ожидает калибровки"
 
@@ -194,7 +196,7 @@ def render_analytics_panel(
     reconciliation: ReconciliationResult,
     is_dual_mode: bool,
 ) -> None:
-    """Render live KPIs, zero-baseline telemetry, cross-camera link banner, event table, and activity log."""
+    """Render live KPIs, status alerts, anomaly table, and chronological activity log."""
     if is_dual_mode and monitor2 is not None and coordinator is not None:
         events = coordinator.merged_events(monitor1, monitor2)
         activity_entries = coordinator.merged_activity_log(monitor1, monitor2)
@@ -211,72 +213,94 @@ def render_analytics_panel(
     with metrics_placeholder.container():
         if is_dual_mode and monitor2 is not None and dual_summary is not None:
             m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric("Подходы КОИБ-1", dual_summary.approaches_cam1)
-            m2.metric("Подходы КОИБ-2", dual_summary.approaches_cam2)
-            m3.metric("Итого подходов", dual_summary.combined_approaches)
-            m4.metric("Зафиксировано аномалий", len(full_events))
-            m5.metric("Расчётная явка", f"{reconciliation.expected_voters:.1f}")
+            m1.metric("Подходы КОИБ-1", dual_summary.approaches_cam1, border=True)
+            m2.metric("Подходы КОИБ-2", dual_summary.approaches_cam2, border=True)
+            m3.metric("Итого подходов", dual_summary.combined_approaches, border=True)
+            m4.metric("Аномалии", len(full_events), border=True)
+            m5.metric(
+                "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
+            )
             st.caption(
-                f"Калибровка «ноль»: **КОИБ-1:** {_baseline_status_text(monitor1)} | "
-                f"**КОИБ-2:** {_baseline_status_text(monitor2)} | "
+                f"Калибровка «ноль» — КОИБ-1: **{_baseline_status_text(monitor1)}**, "
+                f"КОИБ-2: **{_baseline_status_text(monitor2)}** · "
                 f"Силуэтов в ОЗУ (TTL {monitor1.config.appearance_ttl_min} мин): "
                 f"{monitor1.appearance_memory.active_cluster_count + monitor2.appearance_memory.active_cluster_count}"
             )
         else:
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Всего подходов к КОИБ", monitor1.total_approaches)
-            m2.metric("Зафиксировано аномалий", len(full_events))
+            m1.metric("Подходы к КОИБ", monitor1.total_approaches, border=True)
+            m2.metric("Аномалии", len(full_events), border=True)
             diff_val = (
                 f"{monitor1.last_baseline_result.roi_diff_pct:.1f}%"
                 if monitor1.last_baseline_result is not None
                 and monitor1.last_baseline_result.is_calibrated
                 else "—"
             )
-            m3.metric("Отклонение от нуля", diff_val)
-            m4.metric("Расчётная явка", f"{reconciliation.expected_voters:.1f}")
+            m3.metric("Отклонение от нуля", diff_val, border=True)
+            m4.metric(
+                "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
+            )
             st.caption(
-                f"Калибровка «ноль»: **{_baseline_status_text(monitor1)}** | "
+                f"Калибровка «ноль»: **{_baseline_status_text(monitor1)}** · "
                 f"Силуэтов в ОЗУ (TTL {monitor1.config.appearance_ttl_min} мин): "
                 f"{monitor1.appearance_memory.active_cluster_count}"
             )
 
     with status_placeholder.container():
         if is_dual_mode and dual_summary is not None:
-            link_msg = f"**Связка камер:** {dual_summary.link_status_label}"
             if dual_summary.link_status_level == "critical":
-                st.error(link_msg)
+                st.error(
+                    dual_summary.link_status_label,
+                    title="Связка камер",
+                    icon=":material/error:",
+                )
             elif dual_summary.link_status_level == "warning":
-                st.warning(link_msg)
+                st.warning(
+                    dual_summary.link_status_label,
+                    title="Связка камер",
+                    icon=":material/warning:",
+                )
             elif dual_summary.link_status_level == "ok":
-                st.success(link_msg)
+                st.success(
+                    dual_summary.link_status_label,
+                    title="Связка камер",
+                    icon=":material/check_circle:",
+                )
             else:
-                st.info(link_msg)
+                st.info(
+                    dual_summary.link_status_label,
+                    title="Связка камер",
+                    icon=":material/info:",
+                )
 
-        rec_msg = (
-            f"**Статус сверки явки:** {reconciliation.status_label} "
-            f"(подходов: {reconciliation.observed_approaches}, "
-            f"ожидалось: {reconciliation.expected_voters:.1f})"
+        rec_body = (
+            f"{reconciliation.status_label} — зафиксировано подходов: "
+            f"{reconciliation.observed_approaches}, ожидалось по протоколу: "
+            f"{reconciliation.expected_voters:.1f}"
         )
         if reconciliation.level == "critical":
-            st.error(rec_msg)
+            st.error(rec_body, title="Сверка явки", icon=":material/error:")
         elif reconciliation.level == "warning":
-            st.warning(rec_msg)
+            st.warning(rec_body, title="Сверка явки", icon=":material/warning:")
         elif reconciliation.level == "ok":
-            st.success(rec_msg)
+            st.success(rec_body, title="Сверка явки", icon=":material/check_circle:")
         else:
-            st.info(rec_msg)
+            st.info(rec_body, title="Сверка явки", icon=":material/info:")
 
     with table_placeholder.container():
-        st.subheader("Журнал аномалий (обезличенный)")
         df = events_to_dataframe(full_events)
         if df.empty:
-            st.caption("Аномалии пока не зафиксированы.")
+            st.caption("Аномалии за текущую сессию пока не зафиксированы.")
         else:
-            st.dataframe(df, width="stretch", hide_index=True)
+            st.dataframe(
+                df,
+                width="stretch",
+                hide_index=True,
+                alt="Обезличенная таблица зафиксированных аномалий КОИБ с таймкодами",
+            )
 
     with log_placeholder.container():
-        st.subheader("📜 Общий лог активности")
-        recent_entries = activity_entries[-40:]
+        recent_entries = activity_entries[-50:]
         st.code(format_activity_log_text(recent_entries), language=None)
 
 
@@ -287,9 +311,8 @@ def _open_webcam_or_error(camera_index: int, label: str) -> WebcamSource | None:
         st.session_state["running"] = False
         st.session_state["camera_error"] = (
             f"Не удалось открыть веб-камеру {label} (индекс {camera_index}). "
-            "На macOS запускайте приложение командой `python run.py` (она запрашивает "
-            "доступ к камере на главном потоке macOS до старта Streamlit) и проверьте: "
-            "«Системные настройки → Конфиденциальность и безопасность → Камера» для терминала/IDE."
+            "На macOS запускайте приложение через `python run.py` (или десктоп-приложение) "
+            "и проверьте доступ в «Системные настройки → Конфиденциальность и безопасность → Камера»."
         )
         return None
     return src
@@ -299,266 +322,288 @@ def main() -> None:
     """Run the KOIB Digital Observer Streamlit application."""
     init_session_state()
 
-    st.title("🛡️ Цифровой наблюдатель КОИБ")
+    # --- Header & live status badges ---
+    st.title("Цифровой наблюдатель КОИБ", anchor=False)
     st.caption(
-        "Локальный ИИ-мониторинг аномалий в зоне КОИБ с архитектурой Privacy by Design: "
-        "калибровка пустой сцены («ноль»), связка до двух камер и обработка строго в ОЗУ."
+        "Независимый ИИ-мониторинг зоны электронной урны с соблюдением Privacy by Design: "
+        "калибровка пустой сцены, связка до двух камер и обработка строго в оперативной памяти."
     )
 
-    # --- Sidebar configuration ---
-    with st.sidebar:
-        st.header("⚙️ Настройки мониторинга")
-
-        st.subheader("1. Режим камер и источники")
-        cam_mode = st.radio(
-            "Конфигурация камер",
-            options=[
-                "1 камера (КОИБ-1)",
-                "2 камеры (связка КОИБ-1 + КОИБ-2)",
-            ],
-            index=0,
-        )
-        is_dual_mode = cam_mode == "2 камеры (связка КОИБ-1 + КОИБ-2)"
-
-        link_mode = "two_koibs"
-        if is_dual_mode:
-            link_mode_label = st.radio(
-                "Режим связки камер",
-                options=[
-                    "Два КОИБа на участке (КОИБ-1 + КОИБ-2)",
-                    "Два ракурса одного КОИБ (кросс-верификация)",
-                ],
-                index=0,
+    with st.container(horizontal=True):
+        if st.session_state["running"]:
+            st.badge(
+                "Мониторинг активен",
+                icon=":material/fiber_manual_record:",
+                color="green",
             )
-            link_mode = (
-                "two_koibs"
-                if link_mode_label.startswith("Два КОИБа")
-                else "dual_angle"
-            )
-
-        src1_mode = st.radio(
-            "Источник КОИБ-1",
-            options=[
-                "Веб-камера (живая демонстрация)",
-                "Локальный видеофайл (.mp4, .avi)",
-            ],
-            index=0,
-            key="src1_mode",
-        )
-        cam1_index = 0
-        uploaded_file_1 = None
-        if src1_mode == "Веб-камера (живая демонстрация)":
-            cam1_index = int(
-                st.number_input(
-                    "Индекс камеры КОИБ-1",
-                    min_value=0,
-                    max_value=10,
-                    value=0,
-                    step=1,
-                )
-            )
-            src1_label = f"КОИБ-1: Веб-камера #{cam1_index}"
         else:
-            uploaded_file_1 = st.file_uploader(
-                "Видеофайл КОИБ-1 (.mp4, .avi)",
-                type=["mp4", "avi"],
-                key="upload_1",
-            )
-            src1_label = (
-                f"КОИБ-1: {uploaded_file_1.name}"
-                if uploaded_file_1 is not None
-                else "КОИБ-1: файл не выбран"
-            )
+            st.badge("Ожидание запуска", icon=":material/pause_circle:", color="gray")
+        st.badge("Privacy by Design (ОЗУ)", icon=":material/lock:", color="blue")
 
-        src2_mode = "Общая камера 1 (вторая ROI-зона в кадре)"
-        cam2_index = 1
-        uploaded_file_2 = None
-        if is_dual_mode:
-            src2_mode = st.radio(
-                "Источник КОИБ-2",
-                options=[
-                    "Общая камера 1 (вторая ROI-зона в кадре)",
-                    "Веб-камера (индекс 1+)",
-                    "Локальный видеофайл (.mp4, .avi)",
-                ],
-                index=0,
-                key="src2_mode",
+    # --- Sidebar configuration (grouped into clear collapsible sections) ---
+    with st.sidebar:
+        st.header("Параметры системы", icon=":material/tune:")
+
+        with st.expander(
+            "Камеры и источники", expanded=True, icon=":material/videocam:"
+        ):
+            cam_mode = st.segmented_control(
+                "Конфигурация камер",
+                options=["1 камера", "2 камеры (связка)"],
+                default="1 камера",
+                selection_mode="single",
             )
-            if src2_mode == "Общая камера 1 (вторая ROI-зона в кадре)":
-                src2_label = "КОИБ-2: Общий поток (ROI-2)"
-            elif src2_mode == "Веб-камера (индекс 1+)":
-                cam2_index = int(
+            cam_mode = cam_mode or "1 камера"
+            is_dual_mode = cam_mode == "2 камеры (связка)"
+
+            link_mode = "two_koibs"
+            if is_dual_mode:
+                link_mode_choice = st.segmented_control(
+                    "Режим связки",
+                    options=["Два КОИБа", "Два ракурса одного КОИБ"],
+                    default="Два КОИБа",
+                    selection_mode="single",
+                )
+                link_mode = (
+                    "two_koibs"
+                    if (link_mode_choice or "Два КОИБа") == "Два КОИБа"
+                    else "dual_angle"
+                )
+
+            src1_mode = st.segmented_control(
+                "Источник КОИБ-1",
+                options=["Веб-камера", "Видеофайл (.mp4/.avi)"],
+                default="Веб-камера",
+                selection_mode="single",
+                key="src1_mode_seg",
+            )
+            src1_mode = src1_mode or "Веб-камера"
+            cam1_index = 0
+            uploaded_file_1 = None
+            if src1_mode == "Веб-камера":
+                cam1_index = int(
                     st.number_input(
-                        "Индекс камеры КОИБ-2",
+                        "Индекс камеры КОИБ-1",
                         min_value=0,
                         max_value=10,
-                        value=1,
+                        value=0,
                         step=1,
                     )
                 )
-                src2_label = f"КОИБ-2: Веб-камера #{cam2_index}"
+                src1_label = f"КОИБ-1: камера #{cam1_index}"
             else:
-                uploaded_file_2 = st.file_uploader(
-                    "Видеофайл КОИБ-2 (.mp4, .avi)",
+                uploaded_file_1 = st.file_uploader(
+                    "Видеофайл КОИБ-1 (.mp4, .avi)",
                     type=["mp4", "avi"],
-                    key="upload_2",
+                    key="upload_1",
                 )
-                src2_label = (
-                    f"КОИБ-2: {uploaded_file_2.name}"
-                    if uploaded_file_2 is not None
-                    else "КОИБ-2: файл не выбран"
+                src1_label = (
+                    f"КОИБ-1: {uploaded_file_1.name}"
+                    if uploaded_file_1 is not None
+                    else "КОИБ-1: файл не выбран"
                 )
-            st.session_state["source_label"] = f"{src1_label} | {src2_label}"
-        else:
-            st.session_state["source_label"] = src1_label
 
-        st.divider()
-        st.subheader("2. Калибровка пустой сцены («ноль»)")
-        auto_calibrate = st.toggle(
-            "Автокалибровка пустой сцены при старте",
-            value=True,
-            help="Первые секунды после старта система запоминает пустую кабинку/зону как «ноль».",
-        )
-        calib_duration = st.slider(
-            "Длительность калибровки (сек)",
-            min_value=1.5,
-            max_value=10.0,
-            value=3.0,
-            step=0.5,
-        )
-        baseline_occ_pct = st.slider(
-            "Порог расхождения с нулём (% ROI)",
-            min_value=2,
-            max_value=40,
-            value=8,
-            step=1,
-            help="Если доля изменённых пикселей в ROI превышает порог, зона считается занятой.",
-        )
-        baseline_px_thresh = st.slider(
-            "Чувствительность пикселей (Δ яркости)",
-            min_value=10,
-            max_value=60,
-            value=22,
-            step=2,
-        )
-        show_diff_overlay = st.toggle(
-            "Показать маску отклонения от нуля",
-            value=False,
-        )
-        ignore_lighting_changes = st.toggle(
-            "Игнорировать изменение света (только объекты)",
-            value=True,
-            help="Нормализация освещённости + структурная фильтрация, чтобы не реагировать на включение/смену света.",
-        )
-        booth1_label = st.text_input(
-            "Название кабинки / КОИБ-1",
-            value="кабинка 1",
-        ).strip() or "кабинка 1"
-        booth2_label = "кабинка 2"
-        if is_dual_mode:
-            booth2_label = st.text_input(
-                "Название кабинки / КОИБ-2",
-                value="кабинка 2",
-            ).strip() or "кабинка 2"
+            booth1_label = (
+                st.text_input("Название зоны / кабинки КОИБ-1", value="кабинка 1").strip()
+                or "кабинка 1"
+            )
 
-        st.divider()
-        st.subheader("3. Privacy by Design")
-        pixel_width = st.slider(
-            "Разрешение даунскейлинга (ширина, px)",
-            min_value=64,
-            max_value=200,
-            value=160,
-            step=16,
-        )
-        approx_h = int(round(pixel_width * 3 / 4))
-        st.caption(f"Эффективная сетка (4:3): **{pixel_width}×{approx_h} px**")
+            src2_mode = "Общая камера 1 (ROI-2)"
+            cam2_index = 1
+            uploaded_file_2 = None
+            booth2_label = "кабинка 2"
+            if is_dual_mode:
+                src2_mode = st.radio(
+                    "Источник КОИБ-2",
+                    options=[
+                        "Общая камера 1 (ROI-2)",
+                        "Веб-камера (индекс 1+)",
+                        "Видеофайл (.mp4/.avi)",
+                    ],
+                    index=0,
+                    key="src2_mode_radio",
+                )
+                if src2_mode == "Общая камера 1 (ROI-2)":
+                    src2_label = "КОИБ-2: общий поток (ROI-2)"
+                elif src2_mode == "Веб-камера (индекс 1+)":
+                    cam2_index = int(
+                        st.number_input(
+                            "Индекс камеры КОИБ-2",
+                            min_value=0,
+                            max_value=10,
+                            value=1,
+                            step=1,
+                        )
+                    )
+                    src2_label = f"КОИБ-2: камера #{cam2_index}"
+                else:
+                    uploaded_file_2 = st.file_uploader(
+                        "Видеофайл КОИБ-2 (.mp4, .avi)",
+                        type=["mp4", "avi"],
+                        key="upload_2",
+                    )
+                    src2_label = (
+                        f"КОИБ-2: {uploaded_file_2.name}"
+                        if uploaded_file_2 is not None
+                        else "КОИБ-2: файл не выбран"
+                    )
+                booth2_label = (
+                    st.text_input(
+                        "Название зоны / кабинки КОИБ-2", value="кабинка 2"
+                    ).strip()
+                    or "кабинка 2"
+                )
+                st.session_state["source_label"] = f"{src1_label} | {src2_label}"
+            else:
+                st.session_state["source_label"] = src1_label
 
-        silhouette_mode = st.toggle(
-            "Только силуэты / ЧБ",
-            value=False,
-            help="Перевод в оттенки серого + сильное размытие на низком разрешении.",
-        )
-        st.info(
-            "🔒 Кадры, эталоны и видеофайлы обрабатываются **строго в ОЗУ** "
-            "и никогда не сохраняются на диск."
-        )
+        with st.expander(
+            "Приватность (Privacy by Design)",
+            expanded=False,
+            icon=":material/privacy_tip:",
+        ):
+            pixel_width = st.slider(
+                "Ширина пикселизации (px)",
+                min_value=64,
+                max_value=200,
+                value=160,
+                step=16,
+                help="Кадр сжимается в ОЗУ до этой ширины и обратно интерполируется.",
+            )
+            approx_h = int(round(pixel_width * 3 / 4))
+            st.caption(f"Эффективная сетка (4:3): **{pixel_width}×{approx_h} px**")
+            silhouette_mode = st.toggle(
+                "Только силуэты / ЧБ",
+                value=False,
+                help="Оттенки серого + сильное размытие на низком разрешении.",
+            )
+            st.caption(
+                "Кадры, эталоны и видео не записываются на диск — экспортируется только обезличенный отчёт."
+            )
 
-        st.divider()
-        st.subheader("4. Зоны КОИБ (ROI, % от кадра)")
-        shared_cam_2 = is_dual_mode and src2_mode == "Общая камера 1 (вторая ROI-зона в кадре)"
-        if not is_dual_mode:
-            roi1_x = st.slider("Позиция X (%)", 0, 90, 25, step=1, key="r1_x")
-            roi1_y = st.slider("Позиция Y (%)", 0, 90, 20, step=1, key="r1_y")
-            roi1_w = st.slider("Ширина (%)", 10, 100 - roi1_x, min(50, 100 - roi1_x), step=1, key="r1_w")
-            roi1_h = st.slider("Высота (%)", 10, 100 - roi1_y, min(65, 100 - roi1_y), step=1, key="r1_h")
-            roi2_x, roi2_y, roi2_w, roi2_h = 53, 20, 42, 65
-        else:
-            def_x1 = 5 if shared_cam_2 else 25
-            def_w1 = 42 if shared_cam_2 else 50
-            with st.expander("ROI КОИБ-1 (%)", expanded=True):
+        with st.expander(
+            "Зоны КОИБ (ROI, %)", expanded=False, icon=":material/crop_free:"
+        ):
+            shared_cam_2 = is_dual_mode and src2_mode == "Общая камера 1 (ROI-2)"
+            if not is_dual_mode:
+                roi1_x = st.slider("Позиция X (%)", 0, 90, 25, step=1, key="r1_x")
+                roi1_y = st.slider("Позиция Y (%)", 0, 90, 20, step=1, key="r1_y")
+                roi1_w = st.slider(
+                    "Ширина (%)", 10, 100 - roi1_x, min(50, 100 - roi1_x), step=1, key="r1_w"
+                )
+                roi1_h = st.slider(
+                    "Высота (%)", 10, 100 - roi1_y, min(65, 100 - roi1_y), step=1, key="r1_h"
+                )
+                roi2_x, roi2_y, roi2_w, roi2_h = 53, 20, 42, 65
+            else:
+                def_x1 = 5 if shared_cam_2 else 25
+                def_w1 = 42 if shared_cam_2 else 50
+                st.caption("Зона КОИБ-1")
                 roi1_x = st.slider("КОИБ-1 X (%)", 0, 90, def_x1, step=1, key="r1_d_x")
                 roi1_y = st.slider("КОИБ-1 Y (%)", 0, 90, 20, step=1, key="r1_d_y")
-                roi1_w = st.slider("КОИБ-1 Ширина (%)", 10, 100 - roi1_x, min(def_w1, 100 - roi1_x), step=1, key="r1_d_w")
-                roi1_h = st.slider("КОИБ-1 Высота (%)", 10, 100 - roi1_y, min(65, 100 - roi1_y), step=1, key="r1_d_h")
+                roi1_w = st.slider(
+                    "КОИБ-1 Ширина (%)",
+                    10,
+                    100 - roi1_x,
+                    min(def_w1, 100 - roi1_x),
+                    step=1,
+                    key="r1_d_w",
+                )
+                roi1_h = st.slider(
+                    "КОИБ-1 Высота (%)",
+                    10,
+                    100 - roi1_y,
+                    min(65, 100 - roi1_y),
+                    step=1,
+                    key="r1_d_h",
+                )
 
-            def_x2 = 53 if shared_cam_2 else 25
-            def_w2 = 42 if shared_cam_2 else 50
-            with st.expander("ROI КОИБ-2 (%)", expanded=True):
+                def_x2 = 53 if shared_cam_2 else 25
+                def_w2 = 42 if shared_cam_2 else 50
+                st.caption("Зона КОИБ-2")
                 roi2_x = st.slider("КОИБ-2 X (%)", 0, 90, def_x2, step=1, key="r2_d_x")
                 roi2_y = st.slider("КОИБ-2 Y (%)", 0, 90, 20, step=1, key="r2_d_y")
-                roi2_w = st.slider("КОИБ-2 Ширина (%)", 10, 100 - roi2_x, min(def_w2, 100 - roi2_x), step=1, key="r2_d_w")
-                roi2_h = st.slider("КОИБ-2 Высота (%)", 10, 100 - roi2_y, min(65, 100 - roi2_y), step=1, key="r2_d_h")
+                roi2_w = st.slider(
+                    "КОИБ-2 Ширина (%)",
+                    10,
+                    100 - roi2_x,
+                    min(def_w2, 100 - roi2_x),
+                    step=1,
+                    key="r2_d_w",
+                )
+                roi2_h = st.slider(
+                    "КОИБ-2 Высота (%)",
+                    10,
+                    100 - roi2_y,
+                    min(65, 100 - roi2_y),
+                    step=1,
+                    key="r2_d_h",
+                )
 
-        st.divider()
-        st.subheader("5. Пороги аномалий")
-        dwell_threshold = st.slider(
-            "Аномалия 1: задержка у КОИБ (сек)",
-            min_value=3,
-            max_value=60,
-            value=15,
-            step=1,
-        )
-        enable_appearance_check = st.toggle(
-            "Повторный силуэт одежды/роста (ОЗУ, без лиц)",
-            value=True,
-            help="Хранит грубый вектор цвета одежды и пропорций роста в ОЗУ (без головы/лица) для выявления повторных заходов.",
-        )
-        if enable_appearance_check and silhouette_mode:
-            st.caption(
-                "⚠️ В режиме «Только силуэты / ЧБ» цвет одежды недоступен — "
-                "проверка повторного силуэта временно отключена."
+        with st.expander(
+            "Калибровка «нуля» и свет", expanded=False, icon=":material/contrast:"
+        ):
+            auto_calibrate = st.toggle(
+                "Автокалибровка пустой сцены при старте",
+                value=True,
+                help="В первые секунды после старта запоминает пустую зону как «ноль».",
             )
-        appearance_repeat_threshold = st.slider(
-            "Порог повторных подходов силуэта (раз)",
-            min_value=2,
-            max_value=6,
-            value=3,
-            step=1,
-        )
-        appearance_ttl_min = st.slider(
-            "Время хранения силуэта в ОЗУ (TTL, мин)",
-            min_value=1,
-            max_value=30,
-            value=10,
-            step=1,
-        )
-        with st.expander("Параметры перекрытия камеры и детекции"):
+            calib_duration = st.slider(
+                "Длительность калибровки (с)",
+                min_value=1.5,
+                max_value=10.0,
+                value=3.0,
+                step=0.5,
+            )
+            baseline_occ_pct = st.slider(
+                "Порог расхождения с нулём (% ROI)",
+                min_value=2,
+                max_value=40,
+                value=8,
+                step=1,
+            )
+            baseline_px_thresh = st.slider(
+                "Чувствительность Δ яркости",
+                min_value=10,
+                max_value=60,
+                value=22,
+                step=2,
+            )
+            ignore_lighting_changes = st.toggle(
+                "Игнорировать изменение света (только объекты)",
+                value=True,
+            )
+            show_diff_overlay = st.toggle(
+                "Показать маску отклонения от нуля",
+                value=False,
+            )
+
+        with st.expander(
+            "Пороги аномалий и силуэт", expanded=False, icon=":material/warning:"
+        ):
+            dwell_threshold = st.slider(
+                "Аномалия 1: задержка у КОИБ (с)",
+                min_value=3,
+                max_value=60,
+                value=15,
+                step=1,
+            )
             occlusion_duration = st.slider(
-                "Аномалия 2: длительность перекрытия (сек)",
+                "Аномалия 2: перекрытие камеры (с)",
                 min_value=1.0,
                 max_value=15.0,
                 value=3.0,
                 step=0.5,
             )
             brightness_threshold = st.slider(
-                "Минимальная средняя яркость (0–255)",
+                "Мин. средняя яркость (0–255)",
                 min_value=5,
                 max_value=80,
                 value=25,
                 step=1,
             )
             std_threshold = st.slider(
-                "Минимальное СКО пикселей (контраст)",
+                "Мин. СКО пикселей (контраст)",
                 min_value=2,
                 max_value=40,
                 value=12,
@@ -571,6 +616,28 @@ def main() -> None:
                 value=0.35,
                 step=0.05,
             )
+            enable_appearance_check = st.toggle(
+                "Повторный силуэт одежды/роста (ОЗУ, без лиц)",
+                value=True,
+            )
+            if enable_appearance_check and silhouette_mode:
+                st.caption(
+                    "В ЧБ-режиме цвет одежды недоступен — проверка повторного силуэта отключена."
+                )
+            appearance_repeat_threshold = st.slider(
+                "Порог повторов силуэта (раз)",
+                min_value=2,
+                max_value=6,
+                value=3,
+                step=1,
+            )
+            appearance_ttl_min = st.slider(
+                "TTL хранения силуэта в ОЗУ (мин)",
+                min_value=1,
+                max_value=30,
+                value=10,
+                step=1,
+            )
             appearance_similarity_threshold = st.slider(
                 "Порог сходства одежды/роста",
                 min_value=0.60,
@@ -579,24 +646,25 @@ def main() -> None:
                 step=0.02,
             )
 
-        st.divider()
-        st.subheader("6. Сверка явки (Аномалия 3)")
-        protocol_ballots = int(
-            st.number_input(
-                "Количество бюллетеней по протоколу КОИБ",
-                min_value=0,
-                value=0,
-                step=1,
+        with st.expander(
+            "Сверка явки (протокол КОИБ)", expanded=True, icon=":material/fact_check:"
+        ):
+            protocol_ballots = int(
+                st.number_input(
+                    "Количество бюллетеней по протоколу КОИБ",
+                    min_value=0,
+                    value=0,
+                    step=1,
+                )
             )
-        )
-        ballots_per_voter = int(
-            st.number_input(
-                "Бюллетеней на 1 избирателя",
-                min_value=1,
-                value=1,
-                step=1,
+            ballots_per_voter = int(
+                st.number_input(
+                    "Бюллетеней на 1 избирателя",
+                    min_value=1,
+                    value=1,
+                    step=1,
+                )
             )
-        )
 
     common_kwargs = dict(
         dwell_threshold_sec=float(dwell_threshold),
@@ -624,12 +692,12 @@ def main() -> None:
         roi_h_pct=float(roi1_h),
         camera_name="КОИБ-1",
         booth_label=booth1_label,
-        use_wall_clock_for_log=(src1_mode == "Веб-камера (живая демонстрация)"),
+        use_wall_clock_for_log=(src1_mode == "Веб-камера"),
         **common_kwargs,
     )
     use_wall_2 = (
-        src1_mode == "Веб-камера (живая демонстрация)"
-        if src2_mode == "Общая камера 1 (вторая ROI-зона в кадре)"
+        src1_mode == "Веб-камера"
+        if src2_mode == "Общая камера 1 (ROI-2)"
         else src2_mode == "Веб-камера (индекс 1+)"
     )
     cfg2 = MonitorConfig(
@@ -656,72 +724,105 @@ def main() -> None:
     model1 = load_yolo_model("cam1")
     model2 = load_yolo_model("cam2") if is_dual_mode else None
 
-    # --- Top controls bar ---
-    ctrl1, ctrl2, ctrl3, ctrl4, _ = st.columns([1.4, 1.1, 1.5, 1.3, 2.7])
-    if ctrl1.button("▶ Запустить мониторинг", type="primary", width="stretch"):
-        st.session_state["camera_error"] = None
-        st.session_state["running"] = True
-        reset_tracker_state(model1)
-        if model2 is not None:
-            reset_tracker_state(model2)
-        if auto_calibrate and not monitor1.calibrator.is_calibrated:
+    # --- Top action toolbar ---
+    with st.container(horizontal=True):
+        if st.button(
+            "Запустить",
+            type="primary",
+            icon=":material/play_arrow:",
+        ):
+            st.session_state["camera_error"] = None
+            st.session_state["running"] = True
+            reset_tracker_state(model1)
+            if model2 is not None:
+                reset_tracker_state(model2)
+            if auto_calibrate and not monitor1.calibrator.is_calibrated:
+                monitor1.start_calibration()
+            if is_dual_mode and auto_calibrate and not monitor2.calibrator.is_calibrated:
+                monitor2.start_calibration()
+        if st.button("Остановить", icon=":material/stop:"):
+            st.session_state["running"] = False
+        if st.button("Калибровать «ноль»", icon=":material/center_focus_strong:"):
             monitor1.start_calibration()
-        if is_dual_mode and auto_calibrate and not monitor2.calibrator.is_calibrated:
-            monitor2.start_calibration()
-    if ctrl2.button("⏹ Остановить", width="stretch"):
-        st.session_state["running"] = False
-    if ctrl3.button("🎯 Калибровать «ноль»", width="stretch"):
-        monitor1.start_calibration()
-        if is_dual_mode:
-            monitor2.start_calibration()
-    if ctrl4.button("🔄 Сбросить сессию", width="stretch"):
-        st.session_state["running"] = False
-        st.session_state["monitor1"] = KoibMonitor(config=cfg1)
-        st.session_state["monitor2"] = KoibMonitor(config=cfg2)
-        st.session_state["coordinator"] = DualKoibCoordinator(
-            config=DualKoibConfig(link_mode=link_mode)
-        )
-        st.session_state["last_frame_rgb_1"] = None
-        st.session_state["last_frame_rgb_2"] = None
-        st.session_state["camera_error"] = None
-        reset_tracker_state(model1)
-        if model2 is not None:
-            reset_tracker_state(model2)
-        st.rerun()
+            if is_dual_mode:
+                monitor2.start_calibration()
+        if st.button("Сбросить сессию", icon=":material/restart_alt:"):
+            st.session_state["running"] = False
+            st.session_state["monitor1"] = KoibMonitor(config=cfg1)
+            st.session_state["monitor2"] = KoibMonitor(config=cfg2)
+            st.session_state["coordinator"] = DualKoibCoordinator(
+                config=DualKoibConfig(link_mode=link_mode)
+            )
+            st.session_state["last_frame_rgb_1"] = None
+            st.session_state["last_frame_rgb_2"] = None
+            st.session_state["camera_error"] = None
+            reset_tracker_state(model1)
+            if model2 is not None:
+                reset_tracker_state(model2)
+            st.rerun()
 
     # --- Workspace layout ---
     if is_dual_mode:
         vcol1, vcol2 = st.columns(2, gap="medium")
         with vcol1:
-            st.subheader("КОИБ-1 (Privacy by Design)")
-            video_placeholder_1 = st.empty()
+            with st.container(border=True):
+                st.subheader("КОИБ-1", icon=":material/videocam:")
+                video_placeholder_1 = st.empty()
         with vcol2:
-            st.subheader("КОИБ-2 (Privacy by Design)")
-            video_placeholder_2 = st.empty()
+            with st.container(border=True):
+                st.subheader("КОИБ-2", icon=":material/videocam:")
+                video_placeholder_2 = st.empty()
         if st.session_state.get("camera_error"):
-            st.error(st.session_state["camera_error"])
+            st.error(
+                st.session_state["camera_error"],
+                title="Ошибка камеры",
+                icon=":material/videocam_off:",
+            )
 
-        st.subheader("Оперативная аналитика и связка камер")
         metrics_placeholder = st.empty()
         status_placeholder = st.empty()
-        table_placeholder = st.empty()
-        log_placeholder = st.empty()
-        export_placeholder = st.empty()
+        tab_anomalies, tab_log, tab_export = st.tabs(
+            [
+                ":material/warning: Журнал аномалий",
+                ":material/list_alt: Общий лог активности",
+                ":material/download: Экспорт акта",
+            ]
+        )
+        with tab_anomalies:
+            table_placeholder = st.empty()
+        with tab_log:
+            log_placeholder = st.empty()
+        with tab_export:
+            export_placeholder = st.empty()
     else:
         left_col, right_col = st.columns([1.25, 1.0], gap="large")
         with left_col:
-            st.subheader("Видеопоток (Privacy by Design)")
-            video_placeholder_1 = st.empty()
-            video_placeholder_2 = None
+            with st.container(border=True):
+                st.subheader("Видеопоток КОИБ-1", icon=":material/videocam:")
+                video_placeholder_1 = st.empty()
+                video_placeholder_2 = None
             if st.session_state.get("camera_error"):
-                st.error(st.session_state["camera_error"])
+                st.error(
+                    st.session_state["camera_error"],
+                    title="Ошибка камеры",
+                    icon=":material/videocam_off:",
+                )
         with right_col:
-            st.subheader("Оперативная аналитика и сверка")
             metrics_placeholder = st.empty()
             status_placeholder = st.empty()
-            table_placeholder = st.empty()
-            log_placeholder = st.empty()
-            export_placeholder = st.empty()
+            tab_anomalies, tab_log, tab_export = st.tabs(
+                [
+                    ":material/warning: Журнал аномалий",
+                    ":material/list_alt: Общий лог активности",
+                    ":material/download: Экспорт акта",
+                ]
+            )
+            with tab_anomalies:
+                table_placeholder = st.empty()
+            with tab_log:
+                log_placeholder = st.empty()
+            with tab_export:
+                export_placeholder = st.empty()
 
     def build_summary_and_reconciliation() -> tuple[DualKoibSummary | None, ReconciliationResult, dict]:
         if is_dual_mode:
@@ -809,29 +910,31 @@ def main() -> None:
         log_bytes = format_activity_log_text(log_now).encode("utf-8")
 
         with export_placeholder.container():
-            st.divider()
-            dl1, dl2, dl3 = st.columns(3)
-            dl1.download_button(
-                label="📥 Акт видеоаналитики (.csv)",
-                data=csv_bytes,
-                file_name="koib_analytics_act.csv",
-                mime="text/csv",
-                width="stretch",
+            st.caption(
+                "Отчёты формируются без персональных данных, изображений и видеофрагментов."
             )
-            dl2.download_button(
-                label="📄 Акт видеоаналитики (.txt)",
-                data=txt_bytes,
-                file_name="koib_analytics_act.txt",
-                mime="text/plain",
-                width="stretch",
-            )
-            dl3.download_button(
-                label="📜 Скачать общий лог (.txt)",
-                data=log_bytes,
-                file_name="koib_activity_log.txt",
-                mime="text/plain",
-                width="stretch",
-            )
+            with st.container(horizontal=True):
+                st.download_button(
+                    label="Акт видеоаналитики (.csv)",
+                    data=csv_bytes,
+                    file_name="koib_analytics_act.csv",
+                    mime="text/csv",
+                    icon=":material/table_view:",
+                )
+                st.download_button(
+                    label="Акт видеоаналитики (.txt)",
+                    data=txt_bytes,
+                    file_name="koib_analytics_act.txt",
+                    mime="text/plain",
+                    icon=":material/description:",
+                )
+                st.download_button(
+                    label="Общий лог активности (.txt)",
+                    data=log_bytes,
+                    file_name="koib_activity_log.txt",
+                    mime="text/plain",
+                    icon=":material/receipt_long:",
+                )
 
     if not st.session_state["running"]:
         if st.session_state["last_frame_rgb_1"] is not None:
@@ -839,11 +942,13 @@ def main() -> None:
                 st.session_state["last_frame_rgb_1"],
                 channels="RGB",
                 width="stretch",
+                alt="Последний обезличенный кадр видеопотока КОИБ-1 с разметкой зоны и трекингом",
             )
         else:
             video_placeholder_1.info(
-                "Нажмите **«▶ Запустить мониторинг»** (оставьте зону КОИБ пустой на первые "
-                f"{calib_duration:.1f} с для калибровки «нуля»)."
+                f"Нажмите **«Запустить»** (оставьте зону КОИБ пустой на первые {calib_duration:.1f} с для калибровки «нуля»).",
+                title="Готово к запуску",
+                icon=":material/info:",
             )
         if is_dual_mode and video_placeholder_2 is not None:
             if st.session_state["last_frame_rgb_2"] is not None:
@@ -851,9 +956,14 @@ def main() -> None:
                     st.session_state["last_frame_rgb_2"],
                     channels="RGB",
                     width="stretch",
+                    alt="Последний обезличенный кадр видеопотока КОИБ-2 с разметкой зоны и трекингом",
                 )
             else:
-                video_placeholder_2.info("Ожидание второго потока КОИБ-2.")
+                video_placeholder_2.info(
+                    "Поток КОИБ-2 запустится одновременно с КОИБ-1.",
+                    title="Ожидание потока КОИБ-2",
+                    icon=":material/info:",
+                )
         render_export_buttons()
         return
 
@@ -861,7 +971,7 @@ def main() -> None:
     source1 = None
     source2 = None
     try:
-        if src1_mode == "Веб-камера (живая демонстрация)":
+        if src1_mode == "Веб-камера":
             source1 = _open_webcam_or_error(cam1_index, "КОИБ-1")
             if source1 is None:
                 st.rerun()
@@ -869,13 +979,15 @@ def main() -> None:
             if uploaded_file_1 is None:
                 st.session_state["running"] = False
                 video_placeholder_1.warning(
-                    "Сначала загрузите локальный видеофайл КОИБ-1 (.mp4 или .avi)."
+                    "Сначала загрузите локальный видеофайл КОИБ-1 (.mp4 или .avi) в боковой панели.",
+                    title="Файл не выбран",
+                    icon=":material/warning:",
                 )
                 render_export_buttons()
                 return
             source1 = InMemoryVideoSource(uploaded_file_1.getvalue())
 
-        if is_dual_mode and src2_mode != "Общая камера 1 (вторая ROI-зона в кадре)":
+        if is_dual_mode and src2_mode != "Общая камера 1 (ROI-2)":
             if src2_mode == "Веб-камера (индекс 1+)":
                 source2 = _open_webcam_or_error(cam2_index, "КОИБ-2")
                 if source2 is None:
@@ -885,7 +997,9 @@ def main() -> None:
                     st.session_state["running"] = False
                     if video_placeholder_2 is not None:
                         video_placeholder_2.warning(
-                            "Сначала загрузите локальный видеофайл КОИБ-2 (.mp4 или .avi)."
+                            "Сначала загрузите локальный видеофайл КОИБ-2 (.mp4 или .avi).",
+                            title="Файл не выбран",
+                            icon=":material/warning:",
                         )
                     render_export_buttons()
                     return
@@ -897,7 +1011,7 @@ def main() -> None:
         while st.session_state["running"]:
             ok1, raw_frame_1, ts_sec_1 = source1.read()
             if not ok1 or raw_frame_1 is None:
-                if src1_mode == "Веб-камера (живая демонстрация)":
+                if src1_mode == "Веб-камера":
                     st.session_state["camera_error"] = (
                         "Поток с веб-камеры КОИБ-1 прерван или не вернул кадр."
                     )
@@ -911,11 +1025,13 @@ def main() -> None:
                 del raw_frame_1
                 st.session_state["last_frame_rgb_1"] = annotated_rgb_1
                 video_placeholder_1.image(
-                    annotated_rgb_1, channels="RGB", width="stretch"
+                    annotated_rgb_1,
+                    channels="RGB",
+                    width="stretch",
+                    alt="Текущий обезличенный видеопоток КОИБ-1 с зоной ROI и таймерами",
                 )
                 dual_sum_live = None
-            elif src2_mode == "Общая камера 1 (вторая ROI-зона в кадре)":
-                # Share anonymized frame and YOLO track detections across both KOIB ROIs
+            elif src2_mode == "Общая камера 1 (ROI-2)":
                 shared_health = compute_frame_health(raw_frame_1)
                 shared_anon = anonymize_frame(
                     raw_frame_1,
@@ -946,11 +1062,17 @@ def main() -> None:
                 st.session_state["last_frame_rgb_1"] = annotated_rgb_1
                 st.session_state["last_frame_rgb_2"] = annotated_rgb_2
                 video_placeholder_1.image(
-                    annotated_rgb_1, channels="RGB", width="stretch"
+                    annotated_rgb_1,
+                    channels="RGB",
+                    width="stretch",
+                    alt="Текущий обезличенный видеопоток КОИБ-1 с зоной ROI и таймерами",
                 )
                 if video_placeholder_2 is not None:
                     video_placeholder_2.image(
-                        annotated_rgb_2, channels="RGB", width="stretch"
+                        annotated_rgb_2,
+                        channels="RGB",
+                        width="stretch",
+                        alt="Текущий обезличенный видеопоток КОИБ-2 с зоной ROI и таймерами",
                     )
                 dual_sum_live = coordinator.evaluate(
                     ts_sec_1, monitor1, monitor2, dwells1, dwells2
@@ -964,7 +1086,10 @@ def main() -> None:
                 del raw_frame_1
                 st.session_state["last_frame_rgb_1"] = annotated_rgb_1
                 video_placeholder_1.image(
-                    annotated_rgb_1, channels="RGB", width="stretch"
+                    annotated_rgb_1,
+                    channels="RGB",
+                    width="stretch",
+                    alt="Текущий обезличенный видеопоток КОИБ-1 с зоной ROI и таймерами",
                 )
 
                 if ok2 and raw_frame_2 is not None:
@@ -975,7 +1100,10 @@ def main() -> None:
                     st.session_state["last_frame_rgb_2"] = annotated_rgb_2
                     if video_placeholder_2 is not None:
                         video_placeholder_2.image(
-                            annotated_rgb_2, channels="RGB", width="stretch"
+                            annotated_rgb_2,
+                            channels="RGB",
+                            width="stretch",
+                            alt="Текущий обезличенный видеопоток КОИБ-2 с зоной ROI и таймерами",
                         )
                 else:
                     dwells2 = {}
@@ -1010,7 +1138,7 @@ def main() -> None:
                 )
 
             frame_counter += 1
-            if src1_mode == "Веб-камера (живая демонстрация)":
+            if src1_mode == "Веб-камера":
                 time.sleep(0.01)
 
     finally:

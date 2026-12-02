@@ -47,6 +47,13 @@ def main() -> int:
         # Prevent OpenCV inside Streamlit's worker thread from spinning macOS main run loop.
         env["OPENCV_AVFOUNDATION_SKIP_AUTH"] = "1"
 
+    has_address_flag = any(
+        arg == "--server.address" or arg.startswith("--server.address=")
+        for arg in streamlit_args
+    )
+    if not has_address_flag:
+        streamlit_args = ["--server.address", "127.0.0.1", *streamlit_args]
+
     app_path = str(Path(__file__).resolve().parent / "app.py")
     cmd = [sys.executable, "-m", "streamlit", "run", app_path, *streamlit_args]
     return subprocess.call(cmd, env=env)

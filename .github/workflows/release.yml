@@ -1,0 +1,215 @@
+name: Build and Publish Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Run Python & Streamlit UI tests
+        env:
+          PYTHONPATH: .
+        run: pytest -v
+
+      - name: Build Windows desktop archive
+        run: python packaging/build_desktop.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/KOIB-Digital-Observer-Windows-x64.zip
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Run Python & Streamlit UI tests
+        env:
+          PYTHONPATH: .
+        run: pytest -v
+
+      - name: Build macOS app archive
+        run: python packaging/build_desktop.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/KOIB-Digital-Observer-macOS-arm64.zip
+          if-no-files-found: error
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "mobile/package-lock.json"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Export YOLOv8n ONNX for offline Android inference
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install ultralytics onnx
+          python packaging/export_onnx.py
+
+      - name: Test & prepare Android Capacitor project
+        working-directory: mobile
+        run: |
+          npm ci
+          npm test
+          node scripts/prepare_native.mjs android
+
+      - name: Build Android APK
+        working-directory: mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Stage Android APK
+        run: |
+          mkdir -p dist
+          cp mobile/android/app/build/outputs/apk/debug/app-debug.apk dist/KOIB-Digital-Observer-Android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/KOIB-Digital-Observer-Android.apk
+          if-no-files-found: error
+
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "mobile/package-lock.json"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Export YOLOv8n ONNX for offline iOS inference
+        run: |
+          pip install ultralytics onnx
+          python packaging/export_onnx.py
+
+      - name: Test & prepare iOS Capacitor project (SPM)
+        working-directory: mobile
+        run: |
+          npm ci
+          npm test
+          node scripts/prepare_native.mjs ios
+
+      - name: Build unsigned iOS .ipa
+        run: |
+          xcodebuild \
+            -project mobile/ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath mobile/ios/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          mkdir -p dist/Payload
+          cp -R mobile/ios/DerivedData/Build/Products/Release-iphoneos/App.app dist/Payload/App.app
+          (cd dist && zip -qry KOIB-Digital-Observer-iOS-unsigned.ipa Payload)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist/KOIB-Digital-Observer-iOS-unsigned.ipa
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-windows, build-macos, build-android, build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG:-v1.0.0}"
+          fi
+          ls -lh release-assets/
+          cat <<'EOF' > release-notes.md
+          ## Цифровой наблюдатель КОИБ — мультиплатформенный релиз
+
+          Независимый ИИ-мониторинг зоны КОИБ с архитектурой **Privacy by Design** (обработка строго в ОЗУ, без записи видео и персональных данных).
+
+          ### Сборки в релизе
+          - **Windows (`KOIB-Digital-Observer-Windows-x64.zip`):** распакуйте и запустите `KOIB-Digital-Observer.exe` — откроется локальный веб-интерфейс в браузере.
+          - **macOS (`KOIB-Digital-Observer-macOS-arm64.zip`):** распакуйте и откройте `KOIB Digital Observer.app` (Apple Silicon).
+          - **Android (`KOIB-Digital-Observer-Android.apk`):** установите APK (требуется разрешение установки из неизвестных источников), работает офлайн со встроенной `YOLOv8n` ONNX-моделью.
+          - **iPhone / iPad (`KOIB-Digital-Observer-iOS-unsigned.ipa`):** неподписанный `.ipa` (устанавливается через AltStore / Sideloadly / Apple Configurator или подписывается вашим Apple Developer сертификатом).
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Цифровой наблюдатель КОИБ $TAG" \
+              --notes-file release-notes.md
+          fi

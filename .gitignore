@@ -8,6 +8,7 @@ __pycache__/
 .DS_Store
 .env
 *.pt
+*.onnx
 *.mp4
 *.avi
 *.mov
@@ -15,3 +16,14 @@ __pycache__/
 *.jpg
 *.jpeg
 *.png
+dist/
+build/
+*.spec
+*.apk
+*.ipa
+*.zip
+mobile/node_modules/
+mobile/www/vendor/
+mobile/www/models/
+mobile/android/
+mobile/ios/

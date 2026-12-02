@@ -1,0 +1,19 @@
+{
+  "name": "koib-digital-observer-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline Privacy-by-Design KOIB Digital Observer mobile app (Android APK / iOS IPA)",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/engine.test.mjs",
+    "prepare:android": "node scripts/prepare_native.mjs android",
+    "prepare:ios": "node scripts/prepare_native.mjs ios"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.2.0",
+    "@capacitor/cli": "^7.2.0",
+    "@capacitor/core": "^7.2.0",
+    "@capacitor/ios": "^7.2.0",
+    "onnxruntime-web": "^1.21.0"
+  }
+}

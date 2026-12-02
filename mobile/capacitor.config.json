@@ -1,0 +1,12 @@
+{
+  "appId": "io.koib.digitalobserver",
+  "appName": "KOIB Observer",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": false
+  },
+  "ios": {
+    "contentInset": "automatic"
+  }
+}
