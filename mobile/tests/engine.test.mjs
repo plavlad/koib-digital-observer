@@ -5,6 +5,7 @@ import {
   BaselineCalibrator,
   DualKoibCoordinator,
   KoibMonitor,
+  LanNodeSync,
   anonymizeRgba,
   calculateReconciliation,
   computeFrameHealth,
@@ -149,4 +150,39 @@ test("KoibMonitor logs enter/exit/anomaly and repeat silhouette excluding head",
   assert.ok(csv.includes("Цифровой наблюдатель КОИБ"));
   assert.ok(txt.includes("[ОБЩИЙ ЛОГ АКТИВНОСТИ]"));
   assert.equal(computeFrameHealth(blueA, 640, 480).meanBrightness > 0, true);
+});
+
+test("LanNodeSync incrementally packages events/logs without duplicates", () => {
+  const mon = new KoibMonitor({ cameraName: "ТЕЛЕФОН-1", boothLabel: "кабинка 7" });
+  mon.update(
+    0,
+    640,
+    480,
+    [{ trackId: 1, x1: 260, y1: 160, x2: 380, y2: 320, conf: 0.9 }],
+    120,
+    35
+  );
+  const sync = new LanNodeSync({
+    enabled: true,
+    hostUrl: "http://192.168.1.50:8765/",
+    pin: "1234",
+    nodeId: "phone-1",
+    nodeName: "ТЕЛЕФОН-1",
+  });
+  assert.equal(sync.baseUrl(), "http://192.168.1.50:8765");
+
+  const first = sync.buildTelemetryPayload(mon, "abc123");
+  assert.equal(first.logCount, 1);
+  assert.equal(first.payload.approaches, 1);
+  assert.equal(first.payload.preview_jpeg_b64, "abc123");
+  sync.commitTelemetrySent(first.eventCount, first.logCount);
+
+  // Second call without new events sends 0 duplicate logs
+  const second = sync.buildTelemetryPayload(mon);
+  assert.equal(second.logCount, 0);
+  assert.equal(second.payload.activity_log.length, 0);
+
+  const framePayload = sync.buildFramePayload("frameb64", 1.5, { meanBrightness: 120, stdDev: 30 }, mon.config);
+  assert.equal(framePayload.frame_jpeg_b64, "frameb64");
+  assert.equal(framePayload.booth_label, "кабинка 7");
 });

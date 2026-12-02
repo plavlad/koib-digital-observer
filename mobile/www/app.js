@@ -1,6 +1,7 @@
 import {
   DualKoibCoordinator,
   KoibMonitor,
+  LanNodeSync,
   YoloOnnxDetector,
   anonymizeRgba,
   buildFullEvents,
@@ -25,6 +26,9 @@ let monitor1 = new KoibMonitor({ cameraName: "КОИБ-1" });
 let monitor2 = new KoibMonitor({ cameraName: "КОИБ-2" });
 let coordinator = new DualKoibCoordinator();
 const yoloDetector = new YoloOnnxDetector();
+const lanSync = new LanNodeSync();
+const previewSendCanvas = document.createElement("canvas");
+const previewSendCtx = previewSendCanvas.getContext("2d");
 
 let running = false;
 let mediaStream = null;
@@ -32,6 +36,8 @@ let fileUrl = null;
 let rafId = null;
 let startMs = 0;
 let lastProcessMs = 0;
+let lastLanSendMs = 0;
+let lanInFlight = false;
 
 function readSettings() {
   const camMode = $("camMode").value;
@@ -78,6 +84,16 @@ function readSettings() {
   monitor1.syncConfig();
   monitor2.syncConfig();
   coordinator.config.linkMode = linkMode;
+
+  lanSync.config.enabled = $("lanEnabled").checked;
+  lanSync.config.nodeName = $("lanNodeName").value.trim() || "ТЕЛЕФОН-1";
+  lanSync.config.nodeId = lanSync.config.nodeName;
+  lanSync.config.hostUrl = $("lanHostUrl").value.trim();
+  lanSync.config.pin = $("lanPin").value.trim();
+  lanSync.config.processingMode = $("lanProcMode").value;
+  if (lanSync.config.enabled) {
+    monitor1.config.cameraName = lanSync.config.nodeName;
+  }
 
   return {
     isDual,
@@ -138,7 +154,7 @@ function bindSliderLabels() {
     readSettings();
     refreshAnalytics();
   });
-  ["protocolBallots", "ballotsPerVoter", "booth1Label", "booth2Label", "ignoreLighting", "silhouetteMode", "showDiffOverlay", "enableAppearance"].forEach((id) => {
+  ["protocolBallots", "ballotsPerVoter", "booth1Label", "booth2Label", "ignoreLighting", "silhouetteMode", "showDiffOverlay", "enableAppearance", "lanEnabled", "lanNodeName", "lanHostUrl", "lanPin", "lanProcMode"].forEach((id) => {
     $(id).addEventListener("change", () => {
       readSettings();
       refreshAnalytics();
@@ -369,9 +385,6 @@ async function processLoop(nowMs) {
     s.sourceMode === "file" ? video.currentTime : Math.max(0, (performance.now() - startMs) / 1000);
 
   const health = computeFrameHealth(rawRgba, w, h);
-  const base1 = monitor1.evaluateBaseline(rawRgba, w, h, tsSec);
-  const base2 = s.isDual ? monitor2.evaluateBaseline(rawRgba, w, h, tsSec) : null;
-
   const anonRgba = anonymizeRgba(
     rawRgba,
     w,
@@ -379,48 +392,68 @@ async function processLoop(nowMs) {
     monitor1.config.pixelWidth,
     monitor1.config.silhouetteMode
   );
+  const useHostAi = lanSync.config.enabled && lanSync.config.processingMode === "host_ai";
+  const base1 = useHostAi ? null : monitor1.evaluateBaseline(rawRgba, w, h, tsSec);
+  const base2 = !useHostAi && s.isDual ? monitor2.evaluateBaseline(rawRgba, w, h, tsSec) : null;
   rawRgba.fill(0); // Immediately wipe raw frame bytes in RAM
 
-  let detections = [];
-  if (s.useYolo && yoloDetector.ready && !base1.isCalibrating) {
-    try {
-      detections = await yoloDetector.detectAndTrack(
-        window.ort,
-        anonRgba,
-        w,
-        h,
-        s.yoloConf
-      );
-    } catch {
-      detections = [];
+  if (useHostAi) {
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
     }
-  }
+    ctx.putImageData(new ImageData(anonRgba, w, h), 0, 0);
+    if (!lanInFlight && nowMs - lastLanSendMs >= 500) {
+      lastLanSendMs = nowMs;
+      void pushToHost("host_ai", anonRgba, w, h, tsSec, health);
+    }
+  } else {
+    let detections = [];
+    if (s.useYolo && yoloDetector.ready && !base1.isCalibrating) {
+      try {
+        detections = await yoloDetector.detectAndTrack(
+          window.ort,
+          anonRgba,
+          w,
+          h,
+          s.yoloConf
+        );
+      } catch {
+        detections = [];
+      }
+    }
 
-  const dwells1 = monitor1.update(
-    tsSec,
-    w,
-    h,
-    detections,
-    health.meanBrightness,
-    health.stdDev,
-    base1,
-    anonRgba
-  );
-  drawOverlay(anonRgba, w, h, monitor1, detections, dwells1, tsSec, false);
-
-  if (s.isDual) {
-    const dwells2 = monitor2.update(
+    const dwells1 = monitor1.update(
       tsSec,
       w,
       h,
       detections,
       health.meanBrightness,
       health.stdDev,
-      base2,
+      base1,
       anonRgba
     );
-    drawOverlay(anonRgba, w, h, monitor2, detections, dwells2, tsSec, true);
-    coordinator.evaluate(tsSec, monitor1, monitor2, dwells1, dwells2);
+    drawOverlay(anonRgba, w, h, monitor1, detections, dwells1, tsSec, false);
+
+    if (s.isDual) {
+      const dwells2 = monitor2.update(
+        tsSec,
+        w,
+        h,
+        detections,
+        health.meanBrightness,
+        health.stdDev,
+        base2,
+        anonRgba
+      );
+      drawOverlay(anonRgba, w, h, monitor2, detections, dwells2, tsSec, true);
+      coordinator.evaluate(tsSec, monitor1, monitor2, dwells1, dwells2);
+    }
+
+    if (lanSync.config.enabled && !lanInFlight && nowMs - lastLanSendMs >= 900) {
+      lastLanSendMs = nowMs;
+      void pushToHost("edge", anonRgba, w, h, tsSec, health);
+    }
   }
 
   refreshAnalytics();
@@ -507,12 +540,83 @@ function stopMonitoring() {
   $("statusBadge").className = "badge badge-idle";
 }
 
+function encodeSmallJpegBase64(rgba, srcW, srcH, targetW = 160) {
+  const tw = Math.max(64, Math.min(srcW, targetW));
+  const th = Math.max(48, Math.round((tw * srcH) / Math.max(1, srcW)));
+  previewSendCanvas.width = tw;
+  previewSendCanvas.height = th;
+  const tmp = document.createElement("canvas");
+  tmp.width = srcW;
+  tmp.height = srcH;
+  tmp.getContext("2d").putImageData(new ImageData(rgba, srcW, srcH), 0, 0);
+  previewSendCtx.drawImage(tmp, 0, 0, tw, th);
+  const dataUrl = previewSendCanvas.toDataURL("image/jpeg", 0.72);
+  return dataUrl.split(",")[1] || null;
+}
+
+async function pushToHost(mode, anonRgba, w, h, tsSec, health) {
+  const baseUrl = lanSync.baseUrl();
+  if (!baseUrl) return;
+  lanInFlight = true;
+  try {
+    const b64 = encodeSmallJpegBase64(
+      anonRgba,
+      w,
+      h,
+      mode === "host_ai" ? monitor1.config.pixelWidth : 200
+    );
+    if (mode === "host_ai") {
+      const payload = lanSync.buildFramePayload(b64, tsSec, health, monitor1.config);
+      const res = await fetch(`${baseUrl}/api/node/frame`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-KOIB-PIN": lanSync.config.pin,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        $("lanStatusMsg").textContent = `Host AI: подходов ${data.approaches ?? 0}`;
+      }
+    } else {
+      const { payload, eventCount, logCount } = lanSync.buildTelemetryPayload(monitor1, b64);
+      const res = await fetch(`${baseUrl}/api/node/telemetry`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-KOIB-PIN": lanSync.config.pin,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        lanSync.commitTelemetrySent(eventCount, logCount);
+        const data = await res.json();
+        const cmds = data.commands || [];
+        if (cmds.includes("calibrate_zero")) {
+          monitor1.startCalibration();
+          if (readSettings().isDual) monitor2.startCalibration();
+        }
+        if (cmds.includes("reset")) {
+          resetSession();
+        }
+        $("lanStatusMsg").textContent = "Синхронизация с Хостом активна";
+      }
+    }
+  } catch (err) {
+    $("lanStatusMsg").textContent = `Ошибка связи с Хостом: ${err.message || err}`;
+  } finally {
+    lanInFlight = false;
+  }
+}
+
 function resetSession() {
   stopMonitoring();
   monitor1 = new KoibMonitor({ cameraName: "КОИБ-1" });
   monitor2 = new KoibMonitor({ cameraName: "КОИБ-2" });
   coordinator = new DualKoibCoordinator();
   yoloDetector.resetTracker();
+  lanSync.resetCursors();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   $("videoPlaceholder").classList.remove("hidden");
   $("statusBadge").textContent = "Ожидание";
@@ -561,6 +665,25 @@ $("calibrateBtn").addEventListener("click", () => {
   refreshAnalytics();
 });
 $("resetBtn").addEventListener("click", resetSession);
+
+$("lanPingBtn").addEventListener("click", async () => {
+  readSettings();
+  const baseUrl = lanSync.baseUrl();
+  $("lanStatusMsg").textContent = "Проверка связи...";
+  try {
+    const res = await fetch(`${baseUrl}/api/ping`, {
+      headers: { "X-KOIB-PIN": lanSync.config.pin },
+    });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      $("lanStatusMsg").textContent = `Подключено к ${data.host_name} (узлов: ${data.nodes_count})`;
+    } else {
+      $("lanStatusMsg").textContent = `Ошибка: ${data.error || res.status}`;
+    }
+  } catch (err) {
+    $("lanStatusMsg").textContent = `Нет ответа: ${err.message || err}`;
+  }
+});
 
 $("exportCsvBtn").addEventListener("click", () => {
   const { summary, fullEvents, reconciliation } = getSummaryAndState();

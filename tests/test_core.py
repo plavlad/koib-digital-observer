@@ -11,6 +11,8 @@ from ultralytics import YOLO
 
 from core.appearance import extract_silhouette_signature, signature_similarity
 from core.baseline import BaselineCalibrator, BaselineConfig
+from core.lan_client import LanNodeClient
+from core.lan_hub import LanHubServer
 from core.monitor import (
     Detection,
     KoibMonitor,
@@ -574,3 +576,118 @@ def test_streamlit_app_renders_cleanly() -> None:
     assert not at.exception
     assert len(at.title) == 1
     assert "Цифровой наблюдатель КОИБ" in at.title[0].value
+
+
+def test_lan_hub_pin_auth_and_edge_node_sync() -> None:
+    hub = LanHubServer(host="127.0.0.1", port=0, pin="4321", host_name="ГЛАВНЫЙ-ХОСТ")
+    hub.start()
+    try:
+        base_url = f"http://127.0.0.1:{hub.actual_port}"
+
+        bad_client = LanNodeClient(host_url=base_url, pin="0000", node_id="n1", node_name="КАМЕРА-2")
+        ok_bad, msg_bad = bad_client.ping()
+        assert not ok_bad
+        assert "PIN" in msg_bad
+
+        client = LanNodeClient(
+            host_url=base_url,
+            pin="4321",
+            node_id="n1",
+            node_name="КАМЕРА-2",
+            booth_label="кабинка 4",
+        )
+        ok_good, msg_good = client.ping()
+        assert ok_good
+        assert "ГЛАВНЫЙ-ХОСТ" in msg_good
+
+        node_mon = KoibMonitor(
+            config=MonitorConfig(
+                camera_name="КАМЕРА-2",
+                booth_label="кабинка 4",
+                dwell_threshold_sec=5.0,
+            )
+        )
+        det = [Detection(track_id=10, x1=260, y1=160, x2=380, y2=320)]
+        for t in range(0, 7):
+            node_mon.update(float(t), 640, 480, det, 120.0, 35.0)
+        preview = np.full((240, 320, 3), 120, dtype=np.uint8)
+
+        ok_send, cmds = client.send_telemetry(node_mon, preview_bgr=preview)
+        assert ok_send
+        assert cmds == []
+
+        # Sending again without new events must not duplicate log/anomaly entries
+        ok_send_2, _ = client.send_telemetry(node_mon, preview_bgr=preview)
+        assert ok_send_2
+        assert hub.total_remote_approaches() == 1
+        assert len(hub.merged_remote_events()) == 1
+        assert any("кабинка 4 человек зашёл" in e.message for e in hub.merged_remote_activity_log())
+
+        # Host command broadcast reaches edge node on next sync
+        hub.queue_command_all("calibrate_zero")
+        _, cmds_next = client.send_telemetry(node_mon)
+        assert "calibrate_zero" in cmds_next
+
+        snap = hub.get_nodes_snapshot()
+        assert len(snap) == 1
+        assert snap[0]["online"]
+        assert snap[0]["preview_rgb"] is not None
+    finally:
+        hub.stop()
+
+
+def test_lan_hub_host_ai_frame_processing() -> None:
+    def fake_yolo(frame_bgr: np.ndarray, conf: float) -> list[Detection]:
+        _ = (frame_bgr, conf)
+        return [Detection(track_id=5, x1=220, y1=140, x2=420, y2=360, conf=0.9)]
+
+    hub = LanHubServer(
+        host="127.0.0.1",
+        port=0,
+        pin="1234",
+        host_name="ХОСТ-ИИ",
+        yolo_detector=fake_yolo,
+    )
+    hub.start()
+    try:
+        base_url = f"http://127.0.0.1:{hub.actual_port}"
+        client = LanNodeClient(
+            host_url=base_url,
+            pin="1234",
+            node_id="host-ai-node",
+            node_name="ПИКСЕЛЬ-УЗЕЛ",
+            booth_label="кабинка 5",
+        )
+        cfg = MonitorConfig(
+            roi_x_pct=15.0,
+            roi_y_pct=15.0,
+            roi_w_pct=70.0,
+            roi_h_pct=70.0,
+            dwell_threshold_sec=4.0,
+            pixel_width=160,
+            booth_label="кабинка 5",
+            auto_calibrate_on_start=False,
+        )
+        anon = anonymize_frame(np.full((480, 640, 3), 130, dtype=np.uint8), pixel_width=160)
+
+        for t in (0.0, 1.0, 2.0, 3.0, 4.0, 5.0):
+            ok, cmds, resp = client.send_pixelated_frame(anon, t, 130.0, 30.0, cfg)
+            assert ok
+            assert cmds == []
+
+        assert resp["approaches"] == 1
+        assert resp["anomalies_count"] == 1
+        assert hub.total_remote_approaches() == 1
+        assert any(
+            ev.camera_name == "ПИКСЕЛЬ-УЗЕЛ"
+            for ev in hub.merged_remote_events()
+        )
+        assert any(
+            "кабинка 5 человек зашёл" in e.message
+            for e in hub.merged_remote_activity_log()
+        )
+        snap = hub.get_nodes_snapshot()
+        assert snap[0]["processing_mode"] == "host_ai"
+        assert snap[0]["preview_rgb"] is not None
+    finally:
+        hub.stop()

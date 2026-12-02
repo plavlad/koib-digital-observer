@@ -56,14 +56,32 @@ function patchAndroidManifest() {
   );
   if (!fs.existsSync(manifestPath)) return;
   let xml = fs.readFileSync(manifestPath, "utf8");
+  const perms = [];
   if (!xml.includes("android.permission.CAMERA")) {
+    perms.push(
+      '    <uses-permission android:name="android.permission.CAMERA" />',
+      '    <uses-feature android:name="android.hardware.camera" android:required="false" />'
+    );
+  }
+  if (!xml.includes("android.permission.INTERNET")) {
+    perms.push('    <uses-permission android:name="android.permission.INTERNET" />');
+  }
+  if (!xml.includes("android.permission.ACCESS_NETWORK_STATE")) {
+    perms.push(
+      '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />'
+    );
+  }
+  if (perms.length > 0) {
+    xml = xml.replace("<application", `${perms.join("\n")}\n    <application`);
+  }
+  if (!xml.includes("android:usesCleartextTraffic")) {
     xml = xml.replace(
       "<application",
-      '    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application'
+      '<application\n        android:usesCleartextTraffic="true"'
     );
   }
   fs.writeFileSync(manifestPath, xml, "utf8");
-  console.log("[mobile] Patched AndroidManifest.xml with CAMERA permission");
+  console.log("[mobile] Patched AndroidManifest.xml with CAMERA + LAN cleartext permissions");
 }
 
 function patchIosProject() {
@@ -75,6 +93,25 @@ function patchIosProject() {
         "</dict>",
         "\t<key>NSCameraUsageDescription</key>\n" +
           "\t<string>Камера используется только в ОЗУ для обезличенного мониторинга зоны КОИБ без записи видео.</string>\n" +
+          "</dict>"
+      );
+    }
+    if (!plist.includes("NSLocalNetworkUsageDescription")) {
+      plist = plist.replace(
+        "</dict>",
+        "\t<key>NSLocalNetworkUsageDescription</key>\n" +
+          "\t<string>Локальная сеть используется для объединения камер КОИБ и передачи обезличенных событий на главный Хост.</string>\n" +
+          "</dict>"
+      );
+    }
+    if (!plist.includes("NSAllowsLocalNetworking")) {
+      plist = plist.replace(
+        "</dict>",
+        "\t<key>NSAppTransportSecurity</key>\n" +
+          "\t<dict>\n" +
+          "\t\t<key>NSAllowsLocalNetworking</key>\n" +
+          "\t\t<true/>\n" +
+          "\t</dict>\n" +
           "</dict>"
       );
     }

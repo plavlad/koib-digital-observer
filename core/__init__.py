@@ -9,6 +9,8 @@ from core.appearance import (
     signature_similarity,
 )
 from core.baseline import BaselineCalibrator, BaselineConfig, BaselineDiffResult
+from core.lan_client import LanNodeClient
+from core.lan_hub import LanHubServer, RemoteNodeState, get_local_ip
 from core.monitor import (
     ActivityLogEntry,
     AnomalyEvent,
@@ -46,9 +48,11 @@ __all__ = [
     "EphemeralSilhouetteMemory",
     "InMemoryVideoSource",
     "KoibMonitor",
+    "LanHubServer",
+    "LanNodeClient",
     "MonitorConfig",
     "ReconciliationResult",
-    "SilhouetteSignature",
+    "RemoteNodeState",
     "WebcamSource",
     "anonymize_frame",
     "build_full_events",
@@ -61,5 +65,6 @@ __all__ = [
     "format_timecode",
     "generate_csv_report",
     "generate_txt_report",
+    "get_local_ip",
     "signature_similarity",
 ]

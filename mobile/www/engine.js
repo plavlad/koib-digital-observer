@@ -1684,3 +1684,92 @@ export function generateTxtReport(summary, events, reconciliation, activityLog =
   lines.push("====================================================================");
   return lines.join("\n");
 }
+
+export class LanNodeSync {
+  constructor(config = {}) {
+    this.config = {
+      enabled: false,
+      hostUrl: "http://192.168.1.50:8765",
+      pin: "1234",
+      nodeId: "mobile-node-1",
+      nodeName: "МОБИЛЬНЫЙ-1",
+      processingMode: "edge", // "edge" | "host_ai"
+      ...config,
+    };
+    this._sentEvents = 0;
+    this._sentLogs = 0;
+  }
+
+  resetCursors() {
+    this._sentEvents = 0;
+    this._sentLogs = 0;
+  }
+
+  baseUrl() {
+    return String(this.config.hostUrl || "").trim().replace(/\/+$/, "");
+  }
+
+  buildTelemetryPayload(monitor, previewJpegB64 = null) {
+    const newEvents = monitor.events.slice(this._sentEvents);
+    const newLogs = monitor.activityLog.slice(this._sentLogs);
+    const payload = {
+      node_id: this.config.nodeId,
+      node_name: this.config.nodeName,
+      booth_label: monitor.config.boothLabel || this.config.nodeName,
+      approaches: monitor.totalApproaches,
+      is_occluded: monitor.isCurrentlyOccluded,
+      is_calibrated: monitor.calibrator.isCalibrated,
+      roi_diff_pct: monitor.lastBaselineResult ? monitor.lastBaselineResult.roiDiffPct : 0,
+      events: newEvents.map((ev) => ({
+        timecode: ev.timecode,
+        timestamp_sec: ev.timestampSec,
+        anomaly_type: ev.anomalyType,
+        object_id: ev.objectId,
+        duration_sec: ev.durationSec,
+        details: ev.details,
+        camera_name: ev.cameraName,
+      })),
+      activity_log: newLogs.map((entry) => ({
+        timestamp_sec: entry.timestampSec,
+        time_label: entry.timeLabel,
+        camera_name: entry.cameraName,
+        message: entry.message,
+        is_anomaly: entry.isAnomaly,
+      })),
+    };
+    if (previewJpegB64) payload.preview_jpeg_b64 = previewJpegB64;
+    return {
+      payload,
+      eventCount: newEvents.length,
+      logCount: newLogs.length,
+    };
+  }
+
+  commitTelemetrySent(eventCount, logCount) {
+    this._sentEvents += eventCount;
+    this._sentLogs += logCount;
+  }
+
+  buildFramePayload(frameJpegB64, timestampSec, health, monitorConfig) {
+    return {
+      node_id: this.config.nodeId,
+      node_name: this.config.nodeName,
+      booth_label: monitorConfig.boothLabel || this.config.nodeName,
+      timestamp_sec: timestampSec,
+      mean_brightness: health.meanBrightness,
+      std_dev: health.stdDev,
+      roi_x_pct: monitorConfig.roiXPct,
+      roi_y_pct: monitorConfig.roiYPct,
+      roi_w_pct: monitorConfig.roiWPct,
+      roi_h_pct: monitorConfig.roiHPct,
+      dwell_threshold_sec: monitorConfig.dwellThresholdSec,
+      pixel_width: monitorConfig.pixelWidth,
+      silhouette_mode: monitorConfig.silhouetteMode,
+      auto_calibrate_on_start: monitorConfig.autoCalibrateOnStart,
+      use_wall_clock_for_log: monitorConfig.useWallClockForLog,
+      show_diff_overlay: monitorConfig.showDiffOverlay,
+      ignore_lighting_changes: monitorConfig.ignoreLightingChanges,
+      frame_jpeg_b64: frameJpegB64,
+    };
+  }
+}

@@ -267,6 +267,35 @@
             </div>
           </div>
         </details>
+
+        <details class="card">
+          <summary>Подключение к Хосту (LAN / кабель)</summary>
+          <label class="toggle-row">
+            <span>Отправлять данные на главный Хост</span>
+            <input id="lanEnabled" type="checkbox" />
+          </label>
+          <div class="field">
+            <label for="lanNodeName">Имя этого устройства</label>
+            <input id="lanNodeName" type="text" value="ТЕЛЕФОН-1" />
+          </div>
+          <div class="field">
+            <label for="lanHostUrl">Адрес Хоста (Wi-Fi / LAN / USB)</label>
+            <input id="lanHostUrl" type="text" value="http://192.168.1.50:8765" />
+          </div>
+          <div class="field">
+            <label for="lanPin">PIN-код Хоста</label>
+            <input id="lanPin" type="text" value="1234" />
+          </div>
+          <div class="field">
+            <label for="lanProcMode">Где выполнять анализ</label>
+            <select id="lanProcMode">
+              <option value="edge" selected>На телефоне (Edge AI → общий лог Хоста)</option>
+              <option value="host_ai">На Хосте (отправлять пиксели 160×120)</option>
+            </select>
+          </div>
+          <button id="lanPingBtn" class="btn btn-secondary" type="button">Проверить связь с Хостом</button>
+          <p id="lanStatusMsg" class="subtitle"></p>
+        </details>
       </section>
 
       <!-- TAB 3: LOGS & EXPORT -->

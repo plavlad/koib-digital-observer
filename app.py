@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import time
 
 import cv2
@@ -10,6 +11,8 @@ import numpy as np
 import streamlit as st
 from ultralytics import YOLO
 
+from core.lan_client import LanNodeClient
+from core.lan_hub import LanHubServer
 from core.monitor import (
     Detection,
     KoibMonitor,
@@ -72,6 +75,14 @@ def init_session_state() -> None:
         st.session_state["source_label"] = "Веб-камера (индекс 0)"
     if "camera_error" not in st.session_state:
         st.session_state["camera_error"] = None
+    if "lan_hub" not in st.session_state:
+        st.session_state["lan_hub"] = None
+    if "lan_client" not in st.session_state:
+        st.session_state["lan_client"] = None
+    if "node_ping_status" not in st.session_state:
+        st.session_state["node_ping_status"] = None
+    if "node_last_sync_msg" not in st.session_state:
+        st.session_state["node_last_sync_msg"] = None
 
 
 def extract_detections(results: list) -> list[Detection]:
@@ -189,14 +200,16 @@ def render_analytics_panel(
     status_placeholder: st.delta_generator.DeltaGenerator,
     table_placeholder: st.delta_generator.DeltaGenerator,
     log_placeholder: st.delta_generator.DeltaGenerator,
+    nodes_placeholder: st.delta_generator.DeltaGenerator | None,
     monitor1: KoibMonitor,
     monitor2: KoibMonitor | None,
     coordinator: DualKoibCoordinator | None,
     dual_summary: DualKoibSummary | None,
     reconciliation: ReconciliationResult,
     is_dual_mode: bool,
+    lan_hub: LanHubServer | None = None,
 ) -> None:
-    """Render live KPIs, status alerts, anomaly table, and chronological activity log."""
+    """Render live KPIs, status alerts, anomaly table, activity log, and LAN nodes."""
     if is_dual_mode and monitor2 is not None and coordinator is not None:
         events = coordinator.merged_events(monitor1, monitor2)
         activity_entries = coordinator.merged_activity_log(monitor1, monitor2)
@@ -208,6 +221,20 @@ def render_analytics_panel(
         activity_entries = monitor1.activity_log
         last_tc = format_timecode(monitor1.last_timestamp_sec)
 
+    remote_nodes: list[dict] = []
+    remote_approaches = 0
+    if lan_hub is not None and lan_hub.is_running:
+        remote_nodes = lan_hub.get_nodes_snapshot()
+        remote_approaches = sum(n["approaches"] for n in remote_nodes)
+        events = sorted(
+            [*events, *lan_hub.merged_remote_events()],
+            key=lambda ev: ev.timestamp_sec,
+        )
+        activity_entries = sorted(
+            [*activity_entries, *lan_hub.merged_remote_activity_log()],
+            key=lambda entry: entry.timestamp_sec,
+        )
+
     full_events = build_full_events(events, reconciliation, last_tc)
 
     with metrics_placeholder.container():
@@ -215,7 +242,11 @@ def render_analytics_panel(
             m1, m2, m3, m4, m5 = st.columns(5)
             m1.metric("Подходы КОИБ-1", dual_summary.approaches_cam1, border=True)
             m2.metric("Подходы КОИБ-2", dual_summary.approaches_cam2, border=True)
-            m3.metric("Итого подходов", dual_summary.combined_approaches, border=True)
+            m3.metric(
+                "Итого (+сеть)" if remote_nodes else "Итого подходов",
+                dual_summary.combined_approaches + remote_approaches,
+                border=True,
+            )
             m4.metric("Аномалии", len(full_events), border=True)
             m5.metric(
                 "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
@@ -228,7 +259,11 @@ def render_analytics_panel(
             )
         else:
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Подходы к КОИБ", monitor1.total_approaches, border=True)
+            m1.metric(
+                "Подходы (+сеть)" if remote_nodes else "Подходы к КОИБ",
+                monitor1.total_approaches + remote_approaches,
+                border=True,
+            )
             m2.metric("Аномалии", len(full_events), border=True)
             diff_val = (
                 f"{monitor1.last_baseline_result.roi_diff_pct:.1f}%"
@@ -303,6 +338,37 @@ def render_analytics_panel(
         recent_entries = activity_entries[-50:]
         st.code(format_activity_log_text(recent_entries), language=None)
 
+    if nodes_placeholder is not None:
+        with nodes_placeholder.container():
+            if lan_hub is None or not lan_hub.is_running:
+                st.caption("Запустите режим «Хост (главный)» в боковой панели, чтобы подключать другие ПК и телефоны.")
+            elif not remote_nodes:
+                st.info(
+                    f"Хост слушает на **{lan_hub.connect_url}** (PIN `{lan_hub.pin}`). "
+                    "Укажите этот адрес и PIN на других устройствах в локальной сети или по USB-кабелю.",
+                    title="Ожидание устройств",
+                    icon=":material/hub:",
+                )
+            else:
+                cols = st.columns(min(2, len(remote_nodes)))
+                for idx, node in enumerate(remote_nodes):
+                    with cols[idx % len(cols)]:
+                        with st.container(border=True):
+                            status_txt = "Онлайн" if node["online"] else "Офлайн"
+                            mode_txt = "Host AI" if node["processing_mode"] == "host_ai" else "Edge AI"
+                            st.markdown(f"**{node['node_name']}** ({node['booth_label']})")
+                            st.caption(
+                                f"{status_txt} · {mode_txt} · Подходов: **{node['approaches']}** · "
+                                f"Аномалий: **{node['anomalies_count']}** · Δ нуля: **{node['roi_diff_pct']:.1f}%**"
+                            )
+                            if node["preview_rgb"] is not None:
+                                st.image(
+                                    node["preview_rgb"],
+                                    channels="RGB",
+                                    width="stretch",
+                                    alt=f"Обезличенный поток с устройства {node['node_name']}",
+                                )
+
 
 def _open_webcam_or_error(camera_index: int, label: str) -> WebcamSource | None:
     src = WebcamSource(camera_index=camera_index)
@@ -339,6 +405,14 @@ def main() -> None:
         else:
             st.badge("Ожидание запуска", icon=":material/pause_circle:", color="gray")
         st.badge("Privacy by Design (ОЗУ)", icon=":material/lock:", color="blue")
+        active_hub: LanHubServer | None = st.session_state.get("lan_hub")
+        if active_hub is not None and active_hub.is_running:
+            cnt = len(active_hub.get_nodes_snapshot())
+            st.badge(
+                f"Хост LAN: {cnt} узл.",
+                icon=":material/hub:",
+                color="violet",
+            )
 
     # --- Sidebar configuration (grouped into clear collapsible sections) ---
     with st.sidebar:
@@ -456,6 +530,161 @@ def main() -> None:
                 st.session_state["source_label"] = f"{src1_label} | {src2_label}"
             else:
                 st.session_state["source_label"] = src1_label
+
+        with st.expander(
+            "Сеть и объединение устройств",
+            expanded=False,
+            icon=":material/hub:",
+        ):
+            cluster_role = st.segmented_control(
+                "Роль устройства",
+                options=["Автономно", "Хост (главный)", "Узел-камера"],
+                default="Автономно",
+                selection_mode="single",
+                key="cluster_role_seg",
+            )
+            cluster_role = cluster_role or "Автономно"
+
+            node_proc_mode = "edge"
+            node_host_url = "http://127.0.0.1:8765"
+            node_pin = "1234"
+            node_name_cfg = socket.gethostname()[:24] or "УЗЕЛ-1"
+            host_run_yolo = True
+
+            if cluster_role == "Хост (главный)":
+                hub_port = int(
+                    st.number_input(
+                        "Порт Хоста (TCP)",
+                        min_value=1024,
+                        max_value=65535,
+                        value=8765,
+                        step=1,
+                    )
+                )
+                hub_pin = st.text_input(
+                    "PIN-код доступа в сеть",
+                    value="1234",
+                    key="hub_pin_input",
+                ).strip()
+                host_run_yolo = st.toggle(
+                    "Обрабатывать Host-AI узлы на этом Хосте (YOLOv8n)",
+                    value=True,
+                )
+
+                hub_obj: LanHubServer | None = st.session_state.get("lan_hub")
+                hub_running = hub_obj is not None and hub_obj.is_running
+                with st.container(horizontal=True):
+                    if not hub_running:
+                        if st.button("Запустить Хост", type="primary", icon=":material/cell_tower:"):
+                            hub_yolo_model = load_yolo_model("hub")
+
+                            def _hub_detect(frame_bgr: np.ndarray, conf: float) -> list[Detection]:
+                                res = hub_yolo_model.track(
+                                    frame_bgr,
+                                    persist=False,
+                                    classes=[0],
+                                    conf=conf,
+                                    verbose=False,
+                                )
+                                # Assign stable synthetic ID 1 if track ID is unavailable on single-frame hub call
+                                if not res or res[0].boxes is None or len(res[0].boxes) == 0:
+                                    return []
+                                boxes = res[0].boxes
+                                xyxy_list = boxes.xyxy.cpu().tolist()
+                                confs = (
+                                    boxes.conf.cpu().tolist()
+                                    if boxes.conf is not None
+                                    else [1.0] * len(xyxy_list)
+                                )
+                                tids = (
+                                    boxes.id.int().cpu().tolist()
+                                    if boxes.id is not None
+                                    else list(range(1, len(xyxy_list) + 1))
+                                )
+                                return [
+                                    Detection(
+                                        track_id=int(tid),
+                                        x1=int(round(x1)),
+                                        y1=int(round(y1)),
+                                        x2=int(round(x2)),
+                                        y2=int(round(y2)),
+                                        conf=float(c),
+                                    )
+                                    for (x1, y1, x2, y2), tid, c in zip(xyxy_list, tids, confs)
+                                ]
+
+                            new_hub = LanHubServer(
+                                host="0.0.0.0",
+                                port=hub_port,
+                                pin=hub_pin,
+                                host_name=socket.gethostname()[:24] or "ХОСТ-КОИБ",
+                                yolo_detector=_hub_detect if host_run_yolo else None,
+                            )
+                            new_hub.start()
+                            st.session_state["lan_hub"] = new_hub
+                            st.rerun()
+                    else:
+                        if st.button("Остановить Хост", icon=":material/portable_wifi_off:"):
+                            hub_obj.stop()
+                            st.session_state["lan_hub"] = None
+                            st.rerun()
+
+                hub_obj = st.session_state.get("lan_hub")
+                if hub_obj is not None and hub_obj.is_running:
+                    hub_obj.set_pin(hub_pin)
+                    st.success(
+                        f"Адрес для подключения: `{hub_obj.connect_url}` · PIN: `{hub_pin or 'без PIN'}`",
+                        title="Хост активен",
+                        icon=":material/wifi:",
+                    )
+                    st.caption(
+                        f"По USB-кабелю для Android: `adb reverse tcp:{hub_obj.actual_port} tcp:{hub_obj.actual_port}` "
+                        f"и адрес `http://127.0.0.1:{hub_obj.actual_port}`."
+                    )
+            elif cluster_role == "Узел-камера":
+                node_name_cfg = (
+                    st.text_input("Имя этого устройства", value=node_name_cfg).strip()
+                    or "УЗЕЛ-1"
+                )
+                node_host_url = st.text_input(
+                    "Адрес Хоста (URL)",
+                    value="http://192.168.1.50:8765",
+                ).strip()
+                node_pin = st.text_input(
+                    "PIN-код Хоста",
+                    value="1234",
+                    key="node_pin_input",
+                ).strip()
+                proc_choice = st.segmented_control(
+                    "Где считать ИИ",
+                    options=["На этом устройстве (Edge)", "На Хосте (Host AI)"],
+                    default="На этом устройстве (Edge)",
+                    selection_mode="single",
+                    key="node_proc_seg",
+                )
+                node_proc_mode = (
+                    "edge"
+                    if (proc_choice or "На этом устройстве (Edge)")
+                    == "На этом устройстве (Edge)"
+                    else "host_ai"
+                )
+                if st.button("Проверить связь с Хостом", icon=":material/network_check:"):
+                    probe = LanNodeClient(
+                        host_url=node_host_url,
+                        pin=node_pin,
+                        node_id=node_name_cfg,
+                        node_name=node_name_cfg,
+                        booth_label=booth1_label,
+                    )
+                    ok_ping, msg_ping = probe.ping()
+                    st.session_state["node_ping_status"] = (ok_ping, msg_ping)
+                ping_res = st.session_state.get("node_ping_status")
+                if ping_res is not None:
+                    ok_p, msg_p = ping_res
+                    if ok_p:
+                        st.success(msg_p, icon=":material/check_circle:")
+                    else:
+                        st.error(msg_p, icon=":material/error:")
 
         with st.expander(
             "Приватность (Privacy by Design)",
@@ -724,6 +953,8 @@ def main() -> None:
     model1 = load_yolo_model("cam1")
     model2 = load_yolo_model("cam2") if is_dual_mode else None
 
+    lan_hub: LanHubServer | None = st.session_state.get("lan_hub")
+
     # --- Top action toolbar ---
     with st.container(horizontal=True):
         if st.button(
@@ -746,6 +977,8 @@ def main() -> None:
             monitor1.start_calibration()
             if is_dual_mode:
                 monitor2.start_calibration()
+            if lan_hub is not None and lan_hub.is_running:
+                lan_hub.queue_command_all("calibrate_zero")
         if st.button("Сбросить сессию", icon=":material/restart_alt:"):
             st.session_state["running"] = False
             st.session_state["monitor1"] = KoibMonitor(config=cfg1)
@@ -759,6 +992,10 @@ def main() -> None:
             reset_tracker_state(model1)
             if model2 is not None:
                 reset_tracker_state(model2)
+            if lan_hub is not None and lan_hub.is_running:
+                lan_hub.queue_command_all("reset")
+            if st.session_state.get("lan_client") is not None:
+                st.session_state["lan_client"].reset_cursors()
             st.rerun()
 
     # --- Workspace layout ---
@@ -781,10 +1018,11 @@ def main() -> None:
 
         metrics_placeholder = st.empty()
         status_placeholder = st.empty()
-        tab_anomalies, tab_log, tab_export = st.tabs(
+        tab_anomalies, tab_log, tab_nodes, tab_export = st.tabs(
             [
                 ":material/warning: Журнал аномалий",
                 ":material/list_alt: Общий лог активности",
+                ":material/devices: Подключённые устройства",
                 ":material/download: Экспорт акта",
             ]
         )
@@ -792,6 +1030,10 @@ def main() -> None:
             table_placeholder = st.empty()
         with tab_log:
             log_placeholder = st.empty()
+        with tab_nodes:
+            if st.button("Обновить список устройств", icon=":material/refresh:", key="refresh_nodes_dual"):
+                st.rerun()
+            nodes_placeholder = st.empty()
         with tab_export:
             export_placeholder = st.empty()
     else:
@@ -810,10 +1052,11 @@ def main() -> None:
         with right_col:
             metrics_placeholder = st.empty()
             status_placeholder = st.empty()
-            tab_anomalies, tab_log, tab_export = st.tabs(
+            tab_anomalies, tab_log, tab_nodes, tab_export = st.tabs(
                 [
                     ":material/warning: Журнал аномалий",
                     ":material/list_alt: Общий лог активности",
+                    ":material/devices: Подключённые устройства",
                     ":material/download: Экспорт акта",
                 ]
             )
@@ -821,10 +1064,19 @@ def main() -> None:
                 table_placeholder = st.empty()
             with tab_log:
                 log_placeholder = st.empty()
+            with tab_nodes:
+                if st.button("Обновить список устройств", icon=":material/refresh:", key="refresh_nodes_single"):
+                    st.rerun()
+                nodes_placeholder = st.empty()
             with tab_export:
                 export_placeholder = st.empty()
 
     def build_summary_and_reconciliation() -> tuple[DualKoibSummary | None, ReconciliationResult, dict]:
+        remote_app = (
+            lan_hub.total_remote_approaches()
+            if lan_hub is not None and lan_hub.is_running
+            else 0
+        )
         if is_dual_mode:
             dual_sum = coordinator.evaluate(
                 timestamp_sec=max(monitor1.last_timestamp_sec, monitor2.last_timestamp_sec),
@@ -833,7 +1085,7 @@ def main() -> None:
                 active_dwells1={},
                 active_dwells2={},
             )
-            observed = dual_sum.combined_approaches
+            observed = dual_sum.combined_approaches + remote_app
             last_tc = format_timecode(
                 max(monitor1.last_timestamp_sec, monitor2.last_timestamp_sec)
             )
@@ -863,7 +1115,7 @@ def main() -> None:
             }
             return dual_sum, rec, summary
 
-        observed = monitor1.total_approaches
+        observed = monitor1.total_approaches + remote_app
         last_tc = format_timecode(monitor1.last_timestamp_sec)
         rec = calculate_reconciliation(
             observed_approaches=observed,
@@ -872,7 +1124,7 @@ def main() -> None:
         )
         summary = {
             "source_name": st.session_state["source_label"],
-            "camera_mode": "1 камера (КОИБ-1)",
+            "camera_mode": "1 камера (КОИБ-1)" + (" + Хост LAN" if remote_app else ""),
             "calibration_status": _baseline_status_text(monitor1),
             "approaches": observed,
             "protocol_ballots": protocol_ballots,
@@ -887,12 +1139,14 @@ def main() -> None:
         status_placeholder,
         table_placeholder,
         log_placeholder,
+        nodes_placeholder,
         monitor1,
         monitor2 if is_dual_mode else None,
         coordinator if is_dual_mode else None,
         dual_summary,
         reconciliation,
         is_dual_mode=is_dual_mode,
+        lan_hub=lan_hub,
     )
 
     def render_export_buttons() -> None:
@@ -903,6 +1157,15 @@ def main() -> None:
         else:
             ev_now = monitor1.events
             log_now = monitor1.activity_log
+        if lan_hub is not None and lan_hub.is_running:
+            ev_now = sorted(
+                [*ev_now, *lan_hub.merged_remote_events()],
+                key=lambda e: e.timestamp_sec,
+            )
+            log_now = sorted(
+                [*log_now, *lan_hub.merged_remote_activity_log()],
+                key=lambda l: l.timestamp_sec,
+            )
         csv_bytes = generate_csv_report(summary_now, ev_now, rec_now)
         txt_bytes = generate_txt_report(
             summary_now, ev_now, rec_now, activity_log=log_now
@@ -1007,6 +1270,21 @@ def main() -> None:
 
         render_export_buttons()
         frame_counter = 0
+        lan_client: LanNodeClient | None = None
+        if cluster_role == "Узел-камера":
+            lan_client = st.session_state.get("lan_client")
+            if lan_client is None or lan_client.host_url != node_host_url or lan_client.pin != node_pin:
+                lan_client = LanNodeClient(
+                    host_url=node_host_url,
+                    pin=node_pin,
+                    node_id=node_name_cfg,
+                    node_name=node_name_cfg,
+                    booth_label=booth1_label,
+                )
+                st.session_state["lan_client"] = lan_client
+            else:
+                lan_client.node_name = node_name_cfg
+                lan_client.booth_label = booth1_label
 
         while st.session_state["running"]:
             ok1, raw_frame_1, ts_sec_1 = source1.read()
@@ -1018,7 +1296,32 @@ def main() -> None:
                 st.session_state["running"] = False
                 break
 
-            if not is_dual_mode:
+            if cluster_role == "Узел-камера" and node_proc_mode == "host_ai" and lan_client is not None:
+                mean_b, std_d = compute_frame_health(raw_frame_1)
+                anon_1 = anonymize_frame(
+                    raw_frame_1,
+                    pixel_width=cfg1.pixel_width,
+                    silhouette_mode=cfg1.silhouette_mode,
+                )
+                del raw_frame_1
+                if frame_counter % 3 == 0:
+                    ok_send, cmds, _ = lan_client.send_pixelated_frame(
+                        anon_1, ts_sec_1, mean_b, std_d, cfg1
+                    )
+                    if ok_send and "reset" in cmds:
+                        monitor1 = KoibMonitor(config=cfg1)
+                        st.session_state["monitor1"] = monitor1
+                preview_bgr = monitor1.draw_overlay(anon_1, [], {}, ts_sec_1)
+                annotated_rgb_1 = cv2.cvtColor(preview_bgr, cv2.COLOR_BGR2RGB)
+                st.session_state["last_frame_rgb_1"] = annotated_rgb_1
+                video_placeholder_1.image(
+                    annotated_rgb_1,
+                    channels="RGB",
+                    width="stretch",
+                    alt="Обезличенный кадр узла-камеры, передаваемый на Хост",
+                )
+                dual_sum_live = None
+            elif not is_dual_mode:
                 annotated_rgb_1, _, _ = _process_single_frame(
                     raw_frame_1, ts_sec_1, monitor1, model1, conf_threshold
                 )
@@ -1031,6 +1334,16 @@ def main() -> None:
                     alt="Текущий обезличенный видеопоток КОИБ-1 с зоной ROI и таймерами",
                 )
                 dual_sum_live = None
+                if cluster_role == "Узел-камера" and lan_client is not None and frame_counter % 5 == 0:
+                    prev_bgr = cv2.cvtColor(annotated_rgb_1, cv2.COLOR_RGB2BGR)
+                    ok_tel, cmds = lan_client.send_telemetry(monitor1, preview_bgr=prev_bgr)
+                    if ok_tel:
+                        if "calibrate_zero" in cmds:
+                            monitor1.start_calibration()
+                        if "reset" in cmds:
+                            monitor1 = KoibMonitor(config=cfg1)
+                            st.session_state["monitor1"] = monitor1
+                            lan_client.reset_cursors()
             elif src2_mode == "Общая камера 1 (ROI-2)":
                 shared_health = compute_frame_health(raw_frame_1)
                 shared_anon = anonymize_frame(
@@ -1114,11 +1427,22 @@ def main() -> None:
                 )
 
             if frame_counter % 3 == 0:
+                if lan_hub is not None and lan_hub.is_running:
+                    lan_hub.check_cluster_anomalies(
+                        local_occluded=monitor1.is_currently_occluded,
+                        timestamp_sec=ts_sec_1,
+                        use_wall_clock=cfg1.use_wall_clock_for_log,
+                    )
+                remote_app_live = (
+                    lan_hub.total_remote_approaches()
+                    if lan_hub is not None and lan_hub.is_running
+                    else 0
+                )
                 observed_now = (
                     dual_sum_live.combined_approaches
                     if dual_sum_live is not None
                     else monitor1.total_approaches
-                )
+                ) + remote_app_live
                 rec_live = calculate_reconciliation(
                     observed_approaches=observed_now,
                     protocol_ballots=protocol_ballots,
@@ -1129,12 +1453,14 @@ def main() -> None:
                     status_placeholder,
                     table_placeholder,
                     log_placeholder,
+                    nodes_placeholder,
                     monitor1,
                     monitor2 if is_dual_mode else None,
                     coordinator if is_dual_mode else None,
                     dual_sum_live,
                     rec_live,
                     is_dual_mode=is_dual_mode,
+                    lan_hub=lan_hub,
                 )
 
             frame_counter += 1
