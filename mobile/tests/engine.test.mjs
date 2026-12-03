@@ -185,4 +185,85 @@ test("LanNodeSync incrementally packages events/logs without duplicates", () => 
   const framePayload = sync.buildFramePayload("frameb64", 1.5, { meanBrightness: 120, stdDev: 30 }, mon.config);
   assert.equal(framePayload.frame_jpeg_b64, "frameb64");
   assert.equal(framePayload.booth_label, "кабинка 7");
+  assert.equal(framePayload.stabilize_camera_shake, true);
 });
+
+test("Full-frame default, camera shake tolerance, distance estimate and multi-drop counter", () => {
+  const mon = new KoibMonitor({
+    maxDropsPerVisit: 1,
+    dropMotionThreshold: 12,
+    appearanceRepeatThreshold: 2,
+    flickerGraceSec: 1.0,
+  });
+  assert.equal(mon.config.roiXPct, 0);
+  assert.equal(mon.config.roiWPct, 100);
+  assert.equal(mon.config.roiHPct, 100);
+
+  // Camera shake tolerance on textured empty scene shifted by (4, 2) px
+  const w = 320;
+  const h = 240;
+  const base = makeTexturedRgba(w, h, 1.0, 0.0);
+  const shifted = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const sy = Math.max(0, Math.min(h - 1, y - 2));
+    for (let x = 0; x < w; x++) {
+      const sx = Math.max(0, Math.min(w - 1, x - 4));
+      const si = (sy * w + sx) * 4;
+      const di = (y * w + x) * 4;
+      shifted[di] = base[si];
+      shifted[di + 1] = base[si + 1];
+      shifted[di + 2] = base[si + 2];
+      shifted[di + 3] = 255;
+    }
+  }
+  mon.startCalibration();
+  for (const t of [0.0, 1.1, 2.2, 3.3]) {
+    mon.evaluateBaseline(base, w, h, t);
+  }
+  const resShake = mon.evaluateBaseline(shifted, w, h, 4.0);
+  assert.equal(resShake.isCalibrated, true);
+  assert.equal(resShake.isOccupied, false);
+
+  // Distance + drops + 2nd visit repeat alert
+  const near = { trackId: 1, x1: 180, y1: 40, x2: 440, y2: 472, conf: 0.9 };
+  const far = { trackId: 2, x1: 290, y1: 200, x2: 330, y2: 260, conf: 0.9 };
+  assert.ok(mon.estimateDistanceM(near, 640, 480) < mon.estimateDistanceM(far, 640, 480));
+
+  const frameA = new Uint8ClampedArray(640 * 480 * 4);
+  frameA.fill(210);
+  for (let y = 160; y < 460; y++) {
+    for (let x = 240; x < 380; x++) {
+      const i = (y * 640 + x) * 4;
+      const rgb = y < 300 ? [40, 80, 210] : [45, 45, 55];
+      frameA[i] = rgb[0];
+      frameA[i + 1] = rgb[1];
+      frameA[i + 2] = rgb[2];
+      frameA[i + 3] = 255;
+    }
+  }
+  const pulse = new Uint8ClampedArray(frameA);
+  for (let y = 310; y < 430; y++) {
+    for (let x = 250; x < 380; x++) {
+      const i = (y * 640 + x) * 4;
+      pulse[i] = 250;
+      pulse[i + 1] = 250;
+      pulse[i + 2] = 250;
+    }
+  }
+  const det1 = [{ trackId: 11, x1: 230, y1: 100, x2: 390, y2: 465, conf: 0.9 }];
+  mon.update(0.0, 640, 480, det1, 140, 35, null, frameA);
+  mon.update(1.0, 640, 480, det1, 140, 35, null, pulse);
+  mon.update(2.0, 640, 480, det1, 140, 35, null, frameA);
+  mon.update(2.3, 640, 480, det1, 140, 35, null, frameA);
+  mon.update(3.2, 640, 480, det1, 140, 35, null, pulse);
+
+  assert.ok(mon.totalDrops >= 2);
+  assert.ok(mon.events.some((e) => e.anomalyType.includes("Множественное опускание")));
+
+  // Same clothing returns -> repeat on 2nd visit
+  mon.update(6.0, 640, 480, [], 140, 10, null, frameA);
+  const det2 = [{ trackId: 22, x1: 235, y1: 105, x2: 395, y2: 468, conf: 0.9 }];
+  mon.update(8.0, 640, 480, det2, 140, 35, null, frameA);
+  assert.ok(mon.events.some((e) => e.anomalyType.includes("Повторный схожий силуэт")));
+});
+

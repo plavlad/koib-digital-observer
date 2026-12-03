@@ -1,9 +1,10 @@
-"""Domain logic for KOIB zone tracking, anomaly detection, activity log, and overlays."""
+"""Domain logic for KOIB zone tracking, distance estimation, drop counting, and overlays."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import math
 
 import cv2
 import numpy as np
@@ -18,12 +19,12 @@ from core.baseline import BaselineCalibrator, BaselineConfig, BaselineDiffResult
 
 @dataclass
 class MonitorConfig:
-    """Configurable ROI, anomaly thresholds, baseline calibration, and privacy parameters."""
+    """Configurable ROI, anomaly thresholds, distance/drop estimation, and privacy params."""
 
-    roi_x_pct: float = 25.0
-    roi_y_pct: float = 20.0
-    roi_w_pct: float = 50.0
-    roi_h_pct: float = 65.0
+    roi_x_pct: float = 0.0
+    roi_y_pct: float = 0.0
+    roi_w_pct: float = 100.0
+    roi_h_pct: float = 100.0
     dwell_threshold_sec: float = 15.0
     occlusion_duration_sec: float = 3.0
     brightness_threshold: float = 25.0
@@ -39,11 +40,18 @@ class MonitorConfig:
     show_diff_overlay: bool = False
     booth_label: str = "кабинка 1"
     ignore_lighting_changes: bool = True
+    stabilize_camera_shake: bool = True
     use_wall_clock_for_log: bool = False
     enable_appearance_check: bool = True
     appearance_ttl_min: int = 10
-    appearance_repeat_threshold: int = 3
-    appearance_similarity_threshold: float = 0.78
+    appearance_repeat_threshold: int = 2
+    appearance_similarity_threshold: float = 0.68
+    camera_vfov_deg: float = 55.0
+    person_height_m: float = 1.70
+    max_interaction_distance_m: float = 8.0
+    enable_drop_counter: bool = True
+    drop_motion_threshold: float = 14.0
+    max_drops_per_visit: int = 2
 
 
 @dataclass
@@ -104,6 +112,10 @@ class _ActiveVisit:
     appearance_registered: bool = False
     repeat_count: int = 0
     repeat_alert: bool = False
+    frames_seen: int = 0
+    cluster_id: int | None = None
+    last_distance_m: float | None = None
+    drop_count: int = 0
 
 
 @dataclass
@@ -198,7 +210,7 @@ def _camera_hud_tag(camera_name: str) -> str:
 
 @dataclass
 class KoibMonitor:
-    """Stateful KOIB ROI dwell tracker, baseline calibrator, activity logger, and HUD renderer."""
+    """Stateful KOIB ROI dwell tracker, distance/drop estimator, activity logger, and HUD."""
 
     config: MonitorConfig = field(default_factory=MonitorConfig)
     unique_roi_ids: set[int] = field(default_factory=set)
@@ -212,6 +224,8 @@ class KoibMonitor:
     baseline_occupancy_count: int = 0
     untracked_baseline_approaches: int = 0
     current_baseline_dwell_sec: float = 0.0
+    total_drops: int = 0
+    last_nearest_distance_m: float | None = None
     _visits: dict[int, _ActiveVisit] = field(default_factory=dict)
     _baseline_episode: _BaselineEpisode | None = None
     _occlusion_start_ts: float | None = None
@@ -222,7 +236,12 @@ class KoibMonitor:
     _booth_enter_ts: float | None = None
     _booth_last_seen_ts: float | None = None
     _booth_had_anomaly: bool = False
+    _booth_visit_drops: int = 0
+    _booth_multi_drop_alerted: bool = False
     _was_calibrated_logged: bool = False
+    _prev_motion_gray: np.ndarray | None = None
+    _drop_pulse_active: bool = False
+    _last_drop_ts: float = -10.0
 
     def __post_init__(self) -> None:
         self.sync_calibrator_config()
@@ -261,13 +280,17 @@ class KoibMonitor:
             work_width=self.calibrator.config.work_width,
             work_height=self.calibrator.config.work_height,
             ignore_lighting_changes=self.config.ignore_lighting_changes,
+            stabilize_camera_shake=self.config.stabilize_camera_shake,
         )
         self.appearance_memory.config = AppearanceConfig(
             enabled=self.config.enable_appearance_check,
             ttl_sec=float(max(1, int(self.config.appearance_ttl_min))) * 60.0,
             repeat_threshold=max(2, int(self.config.appearance_repeat_threshold)),
             similarity_threshold=float(self.config.appearance_similarity_threshold),
-            min_visit_gap_sec=self.appearance_memory.config.min_visit_gap_sec,
+            min_visit_gap_sec=min(
+                self.appearance_memory.config.min_visit_gap_sec,
+                float(self.config.flicker_grace_sec),
+            ),
         )
 
     def start_calibration(self) -> None:
@@ -293,6 +316,133 @@ class KoibMonitor:
         result = self.calibrator.process_frame(frame_bgr, timestamp_sec, roi_pct)
         self.last_baseline_result = result
         return result
+
+    def estimate_distance_m(
+        self, det: Detection, frame_w: int, frame_h: int
+    ) -> float:
+        """Estimate approximate distance (meters) from camera using pinhole geometry."""
+        vfov = max(20.0, min(110.0, float(self.config.camera_vfov_deg)))
+        f_px = (float(frame_h) * 0.5) / math.tan(math.radians(vfov * 0.5))
+
+        bw = max(8.0, float(det.x2 - det.x1))
+        bh = max(12.0, float(det.y2 - det.y1))
+
+        dist_h = (float(self.config.person_height_m) * f_px) / bh
+        # When legs are cropped at the bottom edge (close to webcam), shoulder width (~0.46m) is more accurate
+        if det.y2 >= frame_h * 0.94:
+            dist_w = (0.46 * f_px) / bw
+            dist = min(dist_h, dist_w)
+        else:
+            dist = dist_h
+
+        return round(max(0.3, min(15.0, dist)), 2)
+
+    def _update_drop_counter(
+        self,
+        timestamp_sec: float,
+        frame_w: int,
+        frame_h: int,
+        anon_frame_bgr: np.ndarray | None,
+        roi: tuple[int, int, int, int],
+        in_range_detections: list[Detection],
+        baseline_occupied: bool,
+    ) -> None:
+        if not self.config.enable_drop_counter or anon_frame_bgr is None:
+            return
+
+        small = cv2.resize(anon_frame_bgr, (160, 120), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(
+            cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0
+        ).astype(np.float32)
+
+        if self._prev_motion_gray is None or self._prev_motion_gray.shape != gray.shape:
+            self._prev_motion_gray = gray
+            return
+
+        diff = np.abs(gray - self._prev_motion_gray)
+        self._prev_motion_gray = gray
+
+        if not in_range_detections and not baseline_occupied:
+            self._drop_pulse_active = False
+            return
+
+        sx = 160.0 / max(1, frame_w)
+        sy = 120.0 / max(1, frame_h)
+
+        if in_range_detections:
+            # Focus on lower 55% of the closest person's bounding box (hand/arm drop zone)
+            det = max(in_range_detections, key=lambda d: (d.x2 - d.x1) * (d.y2 - d.y1))
+            bh = det.y2 - det.y1
+            ix1 = max(0, min(159, int(round(det.x1 * sx))))
+            ix2 = max(ix1 + 1, min(160, int(round(det.x2 * sx))))
+            iy1 = max(0, min(119, int(round((det.y1 + 0.40 * bh) * sy))))
+            iy2 = max(iy1 + 1, min(120, int(round(det.y2 * sy))))
+        else:
+            rx1, ry1, rx2, ry2 = roi
+            ix1 = max(0, min(159, int(round(rx1 * sx))))
+            ix2 = max(ix1 + 1, min(160, int(round(rx2 * sx))))
+            iy1 = max(0, min(119, int(round((ry1 + 0.35 * (ry2 - ry1)) * sy))))
+            iy2 = max(iy1 + 1, min(120, int(round(ry2 * sy))))
+
+        sub = diff[iy1:iy2, ix1:ix2]
+        if sub.size == 0:
+            return
+
+        pulse_energy = float(np.percentile(sub, 92))
+        thresh = float(self.config.drop_motion_threshold)
+
+        if (
+            pulse_energy >= thresh
+            and not self._drop_pulse_active
+            and (timestamp_sec - self._last_drop_ts) >= 0.9
+        ):
+            self._drop_pulse_active = True
+            self._last_drop_ts = timestamp_sec
+            self.total_drops += 1
+            self._booth_visit_drops += 1
+            for det in in_range_detections:
+                v = self._visits.get(det.track_id)
+                if v is not None:
+                    v.drop_count += 1
+
+            if (
+                self._booth_visit_drops > int(self.config.max_drops_per_visit)
+                and not self._booth_multi_drop_alerted
+            ):
+                self._booth_multi_drop_alerted = True
+                self._booth_had_anomaly = True
+                dist_note = (
+                    f", дистанция ~{self.last_nearest_distance_m:.1f} м"
+                    if self.last_nearest_distance_m is not None
+                    else ""
+                )
+                details = (
+                    f"За один подход зафиксировано ~{self._booth_visit_drops} опусканий "
+                    f"при норме ≤ {self.config.max_drops_per_visit}{dist_note}"
+                )
+                obj_id = (
+                    f"ID-{in_range_detections[0].track_id}"
+                    if in_range_detections
+                    else "УРНА-ЗОНА"
+                )
+                event = AnomalyEvent(
+                    timecode=format_timecode(timestamp_sec),
+                    timestamp_sec=float(timestamp_sec),
+                    anomaly_type="Множественное опускание в урну за подход",
+                    object_id=obj_id,
+                    duration_sec=0.0,
+                    details=details,
+                    camera_name=self.config.camera_name,
+                )
+                self.events.append(event)
+                t_lbl = self._log_time(timestamp_sec)
+                self._append_log(
+                    timestamp_sec,
+                    f"АНОМАЛИЯ — {t_lbl} {self.config.booth_label}: {event.anomaly_type} ({details})",
+                    is_anomaly=True,
+                )
+        elif pulse_energy <= thresh * 0.45:
+            self._drop_pulse_active = False
 
     def get_roi_rect(self, frame_w: int, frame_h: int) -> tuple[int, int, int, int]:
         """Convert percentage ROI coordinates into clamped pixel (x1, y1, x2, y2)."""
@@ -406,7 +556,7 @@ class KoibMonitor:
         baseline_result: BaselineDiffResult | None = None,
         anon_frame_bgr: np.ndarray | None = None,
     ) -> dict[int, float]:
-        """Update dwell timers, repeat-silhouette checks, activity log, and anomalies."""
+        """Update dwell timers, distance/drops, repeat-silhouette checks, and activity log."""
         self.last_timestamp_sec = max(self.last_timestamp_sec, float(timestamp_sec))
         self.sync_calibrator_config()
         self.appearance_memory.purge_expired(timestamp_sec)
@@ -417,6 +567,7 @@ class KoibMonitor:
         if baseline_result is not None and baseline_result.is_calibrating:
             self._visits.clear()
             self.current_baseline_dwell_sec = 0.0
+            self.last_nearest_distance_m = None
             return {}
 
         if (
@@ -439,11 +590,21 @@ class KoibMonitor:
 
         roi = self.get_roi_rect(frame_w, frame_h)
         active_dwells: dict[int, float] = {}
+        in_range_detections: list[Detection] = []
+        nearest_dist: float | None = None
 
         for det in detections:
             if not self._is_center_in_roi(det, roi):
                 continue
 
+            dist_m = self.estimate_distance_m(det, frame_w, frame_h)
+            if nearest_dist is None or dist_m < nearest_dist:
+                nearest_dist = dist_m
+
+            if dist_m > float(self.config.max_interaction_distance_m):
+                continue
+
+            in_range_detections.append(det)
             self.unique_roi_ids.add(det.track_id)
             visit = self._visits.get(det.track_id)
             if (
@@ -454,61 +615,73 @@ class KoibMonitor:
                     visit_start_ts=timestamp_sec,
                     last_seen_ts=timestamp_sec,
                     current_dwell_sec=0.0,
+                    last_distance_m=dist_m,
                 )
                 self._visits[det.track_id] = visit
             else:
                 visit.last_seen_ts = timestamp_sec
                 visit.current_dwell_sec = max(0.0, timestamp_sec - visit.visit_start_ts)
+                visit.last_distance_m = dist_m
 
+            visit.frames_seen += 1
             active_dwells[det.track_id] = visit.current_dwell_sec
 
             if (
-                not visit.appearance_registered
-                and self.config.enable_appearance_check
+                self.config.enable_appearance_check
                 and not self.config.silhouette_mode
                 and anon_frame_bgr is not None
             ):
-                sig = extract_silhouette_signature(
-                    anon_frame_bgr, det.x1, det.y1, det.x2, det.y2
-                )
-                if sig is not None:
-                    match = self.appearance_memory.register_visit(
-                        timestamp_sec=timestamp_sec,
-                        track_id=det.track_id,
-                        signature=sig,
+                if not visit.appearance_registered:
+                    sig = extract_silhouette_signature(
+                        anon_frame_bgr, det.x1, det.y1, det.x2, det.y2
                     )
-                    visit.appearance_registered = True
-                    visit.repeat_count = match.visit_count
-                    visit.repeat_alert = match.is_repeat_alert
-                    if match.is_repeat_alert:
-                        achrom_note = (
-                            "; тёмная/нейтральная одежда — требует проверки наблюдателем"
-                            if match.is_achromatic
-                            else ""
+                    if sig is not None:
+                        match = self.appearance_memory.register_visit(
+                            timestamp_sec=timestamp_sec,
+                            track_id=det.track_id,
+                            signature=sig,
                         )
-                        details = (
-                            f"Схожий силуэт одежды/роста (сходство {match.similarity * 100:.0f}%) "
-                            f"зафиксирован {match.visit_count}-й раз за "
-                            f"{self.config.appearance_ttl_min} мин (без биометрии){achrom_note}"
-                        )
-                        event = AnomalyEvent(
-                            timecode=format_timecode(timestamp_sec),
-                            timestamp_sec=float(timestamp_sec),
-                            anomaly_type="Повторный схожий силуэт у КОИБ",
-                            object_id=f"СИЛУЭТ-S{match.cluster_id}",
-                            duration_sec=0.0,
-                            details=details,
-                            camera_name=self.config.camera_name,
-                        )
-                        self.events.append(event)
-                        self._booth_had_anomaly = True
-                        t_lbl = self._log_time(timestamp_sec)
-                        self._append_log(
-                            timestamp_sec,
-                            f"АНОМАЛИЯ — {t_lbl} {self.config.booth_label}: "
-                            f"Повторный схожий силуэт ({match.visit_count}-й подход, "
-                            f"сходство {match.similarity * 100:.0f}%)",
-                            is_anomaly=True,
+                        visit.appearance_registered = True
+                        visit.cluster_id = match.cluster_id
+                        visit.repeat_count = match.visit_count
+                        visit.repeat_alert = match.is_repeat_alert
+                        if match.is_repeat_alert:
+                            achrom_note = (
+                                "; тёмная/нейтральная одежда — требует проверки наблюдателем"
+                                if match.is_achromatic
+                                else ""
+                            )
+                            details = (
+                                f"Схожий силуэт одежды/роста (сходство {match.similarity * 100:.0f}%) "
+                                f"зафиксирован {match.visit_count}-й раз за "
+                                f"{self.config.appearance_ttl_min} мин (без биометрии){achrom_note}"
+                            )
+                            event = AnomalyEvent(
+                                timecode=format_timecode(timestamp_sec),
+                                timestamp_sec=float(timestamp_sec),
+                                anomaly_type="Повторный схожий силуэт у КОИБ",
+                                object_id=f"СИЛУЭТ-S{match.cluster_id}",
+                                duration_sec=0.0,
+                                details=details,
+                                camera_name=self.config.camera_name,
+                            )
+                            self.events.append(event)
+                            self._booth_had_anomaly = True
+                            t_lbl = self._log_time(timestamp_sec)
+                            self._append_log(
+                                timestamp_sec,
+                                f"АНОМАЛИЯ — {t_lbl} {self.config.booth_label}: "
+                                f"Повторный схожий силуэт ({match.visit_count}-й подход, "
+                                f"сходство {match.similarity * 100:.0f}%)",
+                                is_anomaly=True,
+                            )
+                elif visit.frames_seen == 5 and visit.cluster_id is not None:
+                    settled_sig = extract_silhouette_signature(
+                        anon_frame_bgr, det.x1, det.y1, det.x2, det.y2
+                    )
+                    if settled_sig is not None:
+                        self.appearance_memory.refine_cluster(
+                            visit.cluster_id, settled_sig
                         )
 
             if visit.current_dwell_sec >= self.config.dwell_threshold_sec:
@@ -538,6 +711,8 @@ class KoibMonitor:
                 else:
                     visit.active_event.duration_sec = round(visit.current_dwell_sec, 1)
 
+        self.last_nearest_distance_m = nearest_dist
+
         stale_ids = [
             tid
             for tid, visit in self._visits.items()
@@ -557,6 +732,18 @@ class KoibMonitor:
                 has_yolo_in_roi=len(active_dwells) > 0,
             )
 
+        # Estimate ballot drops in the interaction zone
+        if not occluded_now:
+            self._update_drop_counter(
+                timestamp_sec=timestamp_sec,
+                frame_w=frame_w,
+                frame_h=frame_h,
+                anon_frame_bgr=anon_frame_bgr,
+                roi=roi,
+                in_range_detections=in_range_detections,
+                baseline_occupied=baseline_occupied_now,
+            )
+
         # Chronological booth enter/exit log
         occupied_now = bool(active_dwells) or baseline_occupied_now
         if occupied_now:
@@ -564,13 +751,20 @@ class KoibMonitor:
             if not self._booth_occupied:
                 self._booth_occupied = True
                 self._booth_enter_ts = timestamp_sec
+                self._booth_visit_drops = 0
+                self._booth_multi_drop_alerted = False
                 self._booth_had_anomaly = any(
                     d >= self.config.dwell_threshold_sec for d in active_dwells.values()
                 ) or any(v.repeat_alert for v in self._visits.values())
                 t_lbl = self._log_time(timestamp_sec)
+                dist_part = (
+                    f" (~{self.last_nearest_distance_m:.1f} м)"
+                    if self.last_nearest_distance_m is not None
+                    else ""
+                )
                 self._append_log(
                     timestamp_sec,
-                    f"{t_lbl} {self.config.booth_label} человек зашёл",
+                    f"{t_lbl} {self.config.booth_label} человек зашёл{dist_part}",
                     is_anomaly=False,
                 )
         elif self._booth_occupied and self._booth_last_seen_ts is not None:
@@ -582,9 +776,14 @@ class KoibMonitor:
                 )
                 dwell = max(0.0, self._booth_last_seen_ts - enter_ts)
                 t_lbl = self._log_time(timestamp_sec)
+                drop_part = (
+                    f", ~{self._booth_visit_drops} опуск."
+                    if self._booth_visit_drops > 0
+                    else ""
+                )
                 self._append_log(
                     timestamp_sec,
-                    f"{t_lbl} {self.config.booth_label} человек вышел (в зоне {dwell:.1f} с)",
+                    f"{t_lbl} {self.config.booth_label} человек вышел (в зоне {dwell:.1f} с{drop_part})",
                     is_anomaly=False,
                 )
                 if self._booth_had_anomaly:
@@ -597,6 +796,8 @@ class KoibMonitor:
                 self._booth_enter_ts = None
                 self._booth_last_seen_ts = None
                 self._booth_had_anomaly = False
+                self._booth_visit_drops = 0
+                self._booth_multi_drop_alerted = False
 
         # Anomaly 2: Camera view occlusion (brightness drop or flat image variance)
         if occluded_now:
@@ -644,13 +845,13 @@ class KoibMonitor:
         active_dwells: dict[int, float],
         timestamp_sec: float,
     ) -> np.ndarray:
-        """Render semi-transparent KOIB ROI, baseline diff mask, bounding boxes, IDs, and HUD."""
+        """Render KOIB ROI (or full-frame border), diff mask, distance, drops, and HUD."""
         canvas = frame_bgr.copy()
         h, w = canvas.shape[:2]
         rx1, ry1, rx2, ry2 = self.get_roi_rect(w, h)
+        is_full_frame = rx1 <= 2 and ry1 <= 2 and rx2 >= (w - 2) and ry2 >= (h - 2)
         baseline = self.last_baseline_result
 
-        # Optional divergence highlight mask against stabilized empty baseline
         if (
             self.config.show_diff_overlay
             and baseline is not None
@@ -672,7 +873,7 @@ class KoibMonitor:
             and not self._baseline_episode.matched_by_yolo
             and self.current_baseline_dwell_sec >= self.config.dwell_threshold_sec
         )
-        alert_active = has_dwell_alert or self.is_currently_occluded
+        alert_active = has_dwell_alert or self.is_currently_occluded or self._booth_multi_drop_alerted
         if alert_active:
             roi_color = (0, 0, 255)
         elif baseline is not None and baseline.is_occupied:
@@ -680,30 +881,32 @@ class KoibMonitor:
         else:
             roi_color = (46, 204, 113)
 
-        # Semi-transparent ROI fill
-        overlay = canvas.copy()
-        cv2.rectangle(overlay, (rx1, ry1), (rx2, ry2), roi_color, -1)
-        cv2.addWeighted(overlay, 0.22, canvas, 0.78, 0, canvas)
+        if not is_full_frame:
+            overlay = canvas.copy()
+            cv2.rectangle(overlay, (rx1, ry1), (rx2, ry2), roi_color, -1)
+            cv2.addWeighted(overlay, 0.22, canvas, 0.78, 0, canvas)
         cv2.rectangle(canvas, (rx1, ry1), (rx2, ry2), roi_color, 2)
 
         cam_tag = _camera_hud_tag(self.config.camera_name)
-        roi_label = f"ROI: {cam_tag}"
+        roi_label = f"{cam_tag}: FULL" if is_full_frame else f"ROI: {cam_tag}"
         if baseline is not None and baseline.is_calibrated:
             occ_state = "OBJECT" if baseline.is_occupied else "EMPTY"
             roi_label += f" | DIFF:{baseline.roi_diff_pct:.1f}% [{occ_state}]"
+        if self.total_drops > 0:
+            roi_label += f" | DROPS:{self.total_drops}"
 
         cv2.putText(
             canvas,
             roi_label,
             (rx1 + 8, max(52, ry1 + 24)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
+            0.52,
             roi_color,
             2,
             cv2.LINE_AA,
         )
 
-        # Person detections + dwell timer + repeat-silhouette badge
+        # Person detections + distance + dwell timer + drops + repeat-silhouette badge
         for det in detections:
             in_roi = det.track_id in active_dwells
             dwell = active_dwells.get(det.track_id, 0.0)
@@ -714,20 +917,29 @@ class KoibMonitor:
                 in_roi
                 and repeat_cnt >= self.config.appearance_repeat_threshold
             )
+            dist_m = (
+                visit.last_distance_m
+                if visit is not None and visit.last_distance_m is not None
+                else self.estimate_distance_m(det, w, h)
+            )
+            drops = visit.drop_count if visit is not None else 0
+
+            dist_tag = f"{dist_m:.1f}m"
+            drop_tag = f" | D:{drops}" if drops > 0 else ""
 
             if is_over_limit:
                 box_color = (0, 0, 255)
                 suffix = f" [REPEAT x{repeat_cnt}]" if is_repeat else ""
-                label = f"ID:{det.track_id} | {dwell:.1f}s [ALERT]{suffix}"
+                label = f"ID:{det.track_id} | {dist_tag} | {dwell:.1f}s{drop_tag} [ALERT]{suffix}"
             elif is_repeat:
                 box_color = (0, 140, 255)
-                label = f"ID:{det.track_id} | {dwell:.1f}s [REPEAT x{repeat_cnt}]"
+                label = f"ID:{det.track_id} | {dist_tag} | {dwell:.1f}s{drop_tag} [REPEAT x{repeat_cnt}]"
             elif in_roi:
                 box_color = (0, 215, 255)
-                label = f"ID:{det.track_id} | {dwell:.1f}s"
+                label = f"ID:{det.track_id} | {dist_tag} | {dwell:.1f}s{drop_tag}"
             else:
                 box_color = (180, 180, 180)
-                label = f"ID:{det.track_id}"
+                label = f"ID:{det.track_id} | {dist_tag} [FAR]"
 
             cv2.rectangle(canvas, (det.x1, det.y1), (det.x2, det.y2), box_color, 2)
             cx = int((det.x1 + det.x2) / 2)
@@ -735,7 +947,7 @@ class KoibMonitor:
             cv2.circle(canvas, (cx, cy), 4, box_color, -1)
 
             label_y = max(20, det.y1 - 8)
-            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 2)
             cv2.rectangle(
                 canvas,
                 (det.x1, max(0, label_y - th - 6)),
@@ -748,7 +960,7 @@ class KoibMonitor:
                 label,
                 (det.x1 + 4, label_y),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
+                0.50,
                 (0, 0, 0),
                 2,
                 cv2.LINE_AA,

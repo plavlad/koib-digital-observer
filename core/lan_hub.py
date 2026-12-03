@@ -365,10 +365,10 @@ class LanHubServer:
             node = self._get_or_create_node(node_id, node_name, booth_label, "host_ai")
             if node.monitor is None:
                 cfg = MonitorConfig(
-                    roi_x_pct=float(payload.get("roi_x_pct", 15.0)),
-                    roi_y_pct=float(payload.get("roi_y_pct", 15.0)),
-                    roi_w_pct=float(payload.get("roi_w_pct", 70.0)),
-                    roi_h_pct=float(payload.get("roi_h_pct", 70.0)),
+                    roi_x_pct=float(payload.get("roi_x_pct", 0.0)),
+                    roi_y_pct=float(payload.get("roi_y_pct", 0.0)),
+                    roi_w_pct=float(payload.get("roi_w_pct", 100.0)),
+                    roi_h_pct=float(payload.get("roi_h_pct", 100.0)),
                     dwell_threshold_sec=float(payload.get("dwell_threshold_sec", 15.0)),
                     pixel_width=int(payload.get("pixel_width", 160)),
                     silhouette_mode=bool(payload.get("silhouette_mode", False)),
@@ -377,6 +377,11 @@ class LanHubServer:
                     use_wall_clock_for_log=bool(payload.get("use_wall_clock_for_log", True)),
                     show_diff_overlay=bool(payload.get("show_diff_overlay", False)),
                     ignore_lighting_changes=bool(payload.get("ignore_lighting_changes", True)),
+                    stabilize_camera_shake=bool(payload.get("stabilize_camera_shake", True)),
+                    camera_vfov_deg=float(payload.get("camera_vfov_deg", 55.0)),
+                    max_interaction_distance_m=float(payload.get("max_interaction_distance_m", 8.0)),
+                    enable_drop_counter=bool(payload.get("enable_drop_counter", True)),
+                    max_drops_per_visit=int(payload.get("max_drops_per_visit", 2)),
                 )
                 node.monitor = KoibMonitor(config=cfg)
                 if bool(payload.get("auto_calibrate_on_start", True)):

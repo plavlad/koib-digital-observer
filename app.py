@@ -247,7 +247,7 @@ def render_analytics_panel(
                 dual_summary.combined_approaches + remote_approaches,
                 border=True,
             )
-            m4.metric("Аномалии", len(full_events), border=True)
+            m4.metric("Опусканий / Аном.", f"{monitor1.total_drops + monitor2.total_drops} / {len(full_events)}", border=True)
             m5.metric(
                 "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
             )
@@ -258,21 +258,21 @@ def render_analytics_panel(
                 f"{monitor1.appearance_memory.active_cluster_count + monitor2.appearance_memory.active_cluster_count}"
             )
         else:
-            m1, m2, m3, m4 = st.columns(4)
+            m1, m2, m3, m4, m5 = st.columns(5)
             m1.metric(
                 "Подходы (+сеть)" if remote_nodes else "Подходы к КОИБ",
                 monitor1.total_approaches + remote_approaches,
                 border=True,
             )
-            m2.metric("Аномалии", len(full_events), border=True)
-            diff_val = (
-                f"{monitor1.last_baseline_result.roi_diff_pct:.1f}%"
-                if monitor1.last_baseline_result is not None
-                and monitor1.last_baseline_result.is_calibrated
+            m2.metric("Опусканий в урну", monitor1.total_drops, border=True)
+            dist_txt = (
+                f"~{monitor1.last_nearest_distance_m:.1f} м"
+                if monitor1.last_nearest_distance_m is not None
                 else "—"
             )
-            m3.metric("Отклонение от нуля", diff_val, border=True)
-            m4.metric(
+            m3.metric("Дистанция", dist_txt, border=True)
+            m4.metric("Аномалии", len(full_events), border=True)
+            m5.metric(
                 "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
             )
             st.caption(
@@ -715,21 +715,29 @@ def main() -> None:
         ):
             shared_cam_2 = is_dual_mode and src2_mode == "Общая камера 1 (ROI-2)"
             if not is_dual_mode:
-                roi1_x = st.slider("Позиция X (%)", 0, 90, 25, step=1, key="r1_x")
-                roi1_y = st.slider("Позиция Y (%)", 0, 90, 20, step=1, key="r1_y")
-                roi1_w = st.slider(
-                    "Ширина (%)", 10, 100 - roi1_x, min(50, 100 - roi1_x), step=1, key="r1_w"
+                full_frame_roi = st.toggle(
+                    "Весь кадр (100% изображения)",
+                    value=True,
+                    help="Анализировать всё изображение с камеры без ограничения прямоугольной подзоной.",
                 )
-                roi1_h = st.slider(
-                    "Высота (%)", 10, 100 - roi1_y, min(65, 100 - roi1_y), step=1, key="r1_h"
-                )
+                if full_frame_roi:
+                    roi1_x, roi1_y, roi1_w, roi1_h = 0, 0, 100, 100
+                else:
+                    roi1_x = st.slider("Позиция X (%)", 0, 90, 15, step=1, key="r1_x")
+                    roi1_y = st.slider("Позиция Y (%)", 0, 90, 15, step=1, key="r1_y")
+                    roi1_w = st.slider(
+                        "Ширина (%)", 10, 100 - roi1_x, min(70, 100 - roi1_x), step=1, key="r1_w"
+                    )
+                    roi1_h = st.slider(
+                        "Высота (%)", 10, 100 - roi1_y, min(70, 100 - roi1_y), step=1, key="r1_h"
+                    )
                 roi2_x, roi2_y, roi2_w, roi2_h = 53, 20, 42, 65
             else:
-                def_x1 = 5 if shared_cam_2 else 25
-                def_w1 = 42 if shared_cam_2 else 50
+                def_x1 = 0 if shared_cam_2 else 0
+                def_w1 = 48 if shared_cam_2 else 100
                 st.caption("Зона КОИБ-1")
                 roi1_x = st.slider("КОИБ-1 X (%)", 0, 90, def_x1, step=1, key="r1_d_x")
-                roi1_y = st.slider("КОИБ-1 Y (%)", 0, 90, 20, step=1, key="r1_d_y")
+                roi1_y = st.slider("КОИБ-1 Y (%)", 0, 90, 0, step=1, key="r1_d_y")
                 roi1_w = st.slider(
                     "КОИБ-1 Ширина (%)",
                     10,
@@ -742,16 +750,16 @@ def main() -> None:
                     "КОИБ-1 Высота (%)",
                     10,
                     100 - roi1_y,
-                    min(65, 100 - roi1_y),
+                    min(100, 100 - roi1_y),
                     step=1,
                     key="r1_d_h",
                 )
 
-                def_x2 = 53 if shared_cam_2 else 25
-                def_w2 = 42 if shared_cam_2 else 50
+                def_x2 = 52 if shared_cam_2 else 0
+                def_w2 = 48 if shared_cam_2 else 100
                 st.caption("Зона КОИБ-2")
                 roi2_x = st.slider("КОИБ-2 X (%)", 0, 90, def_x2, step=1, key="r2_d_x")
-                roi2_y = st.slider("КОИБ-2 Y (%)", 0, 90, 20, step=1, key="r2_d_y")
+                roi2_y = st.slider("КОИБ-2 Y (%)", 0, 90, 0, step=1, key="r2_d_y")
                 roi2_w = st.slider(
                     "КОИБ-2 Ширина (%)",
                     10,
@@ -764,13 +772,13 @@ def main() -> None:
                     "КОИБ-2 Высота (%)",
                     10,
                     100 - roi2_y,
-                    min(65, 100 - roi2_y),
+                    min(100, 100 - roi2_y),
                     step=1,
                     key="r2_d_h",
                 )
 
         with st.expander(
-            "Калибровка «нуля» и свет", expanded=False, icon=":material/contrast:"
+            "Калибровка «нуля», свет и тряска", expanded=False, icon=":material/contrast:"
         ):
             auto_calibrate = st.toggle(
                 "Автокалибровка пустой сцены при старте",
@@ -802,13 +810,18 @@ def main() -> None:
                 "Игнорировать изменение света (только объекты)",
                 value=True,
             )
+            stabilize_camera_shake = st.toggle(
+                "Компенсация тряски камеры",
+                value=True,
+                help="Выравнивает сдвиг кадра (phase correlation) и сглаживает 1-px дрожание границ.",
+            )
             show_diff_overlay = st.toggle(
                 "Показать маску отклонения от нуля",
                 value=False,
             )
 
         with st.expander(
-            "Пороги аномалий и силуэт", expanded=False, icon=":material/warning:"
+            "Аномалии, дистанция и силуэт", expanded=False, icon=":material/warning:"
         ):
             dwell_threshold = st.slider(
                 "Аномалия 1: задержка у КОИБ (с)",
@@ -857,7 +870,7 @@ def main() -> None:
                 "Порог повторов силуэта (раз)",
                 min_value=2,
                 max_value=6,
-                value=3,
+                value=2,
                 step=1,
             )
             appearance_ttl_min = st.slider(
@@ -869,10 +882,44 @@ def main() -> None:
             )
             appearance_similarity_threshold = st.slider(
                 "Порог сходства одежды/роста",
-                min_value=0.60,
+                min_value=0.55,
                 max_value=0.95,
-                value=0.78,
+                value=0.68,
                 step=0.02,
+            )
+            st.caption("Дальность и опускания в урну")
+            camera_vfov_deg = st.slider(
+                "Вертикальный угол обзора камеры (FOV, °)",
+                min_value=35,
+                max_value=90,
+                value=55,
+                step=1,
+            )
+            max_interaction_distance_m = st.slider(
+                "Макс. дистанция взаимодействия с урной (м)",
+                min_value=1.0,
+                max_value=15.0,
+                value=8.0,
+                step=0.5,
+                help="Объекты дальше этого расстояния от камеры считаются проходящим фоном и не засчитываются как подход к КОИБ.",
+            )
+            enable_drop_counter = st.toggle(
+                "Оценка количества опусканий в урну",
+                value=True,
+            )
+            drop_motion_threshold = st.slider(
+                "Чувствительность импульса опускания",
+                min_value=6,
+                max_value=35,
+                value=14,
+                step=1,
+            )
+            max_drops_per_visit = st.slider(
+                "Норма опусканий за 1 подход (аномалия если >)",
+                min_value=1,
+                max_value=6,
+                value=2,
+                step=1,
             )
 
         with st.expander(
@@ -908,10 +955,16 @@ def main() -> None:
         baseline_occupancy_pct=float(baseline_occ_pct),
         show_diff_overlay=bool(show_diff_overlay),
         ignore_lighting_changes=bool(ignore_lighting_changes),
+        stabilize_camera_shake=bool(stabilize_camera_shake),
         enable_appearance_check=bool(enable_appearance_check),
         appearance_ttl_min=int(appearance_ttl_min),
         appearance_repeat_threshold=int(appearance_repeat_threshold),
         appearance_similarity_threshold=float(appearance_similarity_threshold),
+        camera_vfov_deg=float(camera_vfov_deg),
+        max_interaction_distance_m=float(max_interaction_distance_m),
+        enable_drop_counter=bool(enable_drop_counter),
+        drop_motion_threshold=float(drop_motion_threshold),
+        max_drops_per_visit=int(max_drops_per_visit),
     )
 
     cfg1 = MonitorConfig(
@@ -1106,6 +1159,7 @@ def main() -> None:
                     f"КОИБ-2: {_baseline_status_text(monitor2)}"
                 ),
                 "approaches": observed,
+                "total_drops": monitor1.total_drops + monitor2.total_drops,
                 "approaches_cam1": dual_sum.approaches_cam1,
                 "approaches_cam2": dual_sum.approaches_cam2,
                 "link_status": dual_sum.link_status_label,
@@ -1127,6 +1181,7 @@ def main() -> None:
             "camera_mode": "1 камера (КОИБ-1)" + (" + Хост LAN" if remote_app else ""),
             "calibration_status": _baseline_status_text(monitor1),
             "approaches": observed,
+            "total_drops": monitor1.total_drops,
             "protocol_ballots": protocol_ballots,
             "ballots_per_voter": ballots_per_voter,
             "last_timecode": last_tc,

@@ -48,6 +48,14 @@
             <strong id="kpiApproaches" class="kpi-value">0</strong>
           </div>
           <div class="kpi-card">
+            <span class="kpi-label">Опусканий в урну</span>
+            <strong id="kpiDrops" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Дистанция</span>
+            <strong id="kpiDistance" class="kpi-value">—</strong>
+          </div>
+          <div class="kpi-card">
             <span class="kpi-label">Аномалии</span>
             <strong id="kpiAnomalies" class="kpi-value">0</strong>
           </div>
@@ -118,23 +126,29 @@
 
         <details class="card">
           <summary>Зоны КОИБ (ROI, % от кадра)</summary>
-          <p class="field-caption">Зона КОИБ-1</p>
-          <div class="grid-2">
-            <div class="field">
-              <label for="roi1X">X: <span id="roi1XVal">25</span>%</label>
-              <input id="roi1X" type="range" min="0" max="90" value="25" />
-            </div>
-            <div class="field">
-              <label for="roi1Y">Y: <span id="roi1YVal">20</span>%</label>
-              <input id="roi1Y" type="range" min="0" max="90" value="20" />
-            </div>
-            <div class="field">
-              <label for="roi1W">Ширина: <span id="roi1WVal">50</span>%</label>
-              <input id="roi1W" type="range" min="10" max="100" value="50" />
-            </div>
-            <div class="field">
-              <label for="roi1H">Высота: <span id="roi1HVal">65</span>%</label>
-              <input id="roi1H" type="range" min="10" max="100" value="65" />
+          <label class="toggle-row">
+            <span>Весь кадр (100% изображения)</span>
+            <input id="fullFrameMode" type="checkbox" checked />
+          </label>
+          <div id="roi1SlidersWrap" class="hidden">
+            <p class="field-caption">Зона КОИБ-1</p>
+            <div class="grid-2">
+              <div class="field">
+                <label for="roi1X">X: <span id="roi1XVal">0</span>%</label>
+                <input id="roi1X" type="range" min="0" max="90" value="0" />
+              </div>
+              <div class="field">
+                <label for="roi1Y">Y: <span id="roi1YVal">0</span>%</label>
+                <input id="roi1Y" type="range" min="0" max="90" value="0" />
+              </div>
+              <div class="field">
+                <label for="roi1W">Ширина: <span id="roi1WVal">100</span>%</label>
+                <input id="roi1W" type="range" min="10" max="100" value="100" />
+              </div>
+              <div class="field">
+                <label for="roi1H">Высота: <span id="roi1HVal">100</span>%</label>
+                <input id="roi1H" type="range" min="10" max="100" value="100" />
+              </div>
             </div>
           </div>
           <div id="roi2Wrap" class="hidden">
@@ -184,6 +198,10 @@
             </label>
             <input id="baselinePxThresh" type="range" min="10" max="60" step="2" value="22" />
           </div>
+          <label class="toggle-row">
+            <span>Компенсация тряски камеры</span>
+            <input id="stabilizeShake" type="checkbox" checked />
+          </label>
           <label class="toggle-row">
             <span>Игнорировать изменение света</span>
             <input id="ignoreLighting" type="checkbox" checked />
@@ -236,9 +254,9 @@
           </label>
           <div class="field">
             <label for="repeatThreshold">
-              Порог повторов силуэта: <span id="repeatThresholdVal">3</span> раза
+              Порог повторов силуэта: <span id="repeatThresholdVal">2</span> раза
             </label>
-            <input id="repeatThreshold" type="range" min="2" max="6" step="1" value="3" />
+            <input id="repeatThreshold" type="range" min="2" max="6" step="1" value="2" />
           </div>
           <div class="field">
             <label for="appearanceTtl">
@@ -248,9 +266,37 @@
           </div>
           <div class="field">
             <label for="appearanceSim">
-              Сходство силуэта: <span id="appearanceSimVal">0.78</span>
+              Сходство силуэта: <span id="appearanceSimVal">0.68</span>
             </label>
-            <input id="appearanceSim" type="range" min="0.60" max="0.95" step="0.02" value="0.78" />
+            <input id="appearanceSim" type="range" min="0.55" max="0.95" step="0.01" value="0.68" />
+          </div>
+          <div class="field">
+            <label for="cameraVfov">
+              Вертикальный угол камеры (FOV): <span id="cameraVfovVal">55</span>°
+            </label>
+            <input id="cameraVfov" type="range" min="35" max="90" step="5" value="55" />
+          </div>
+          <div class="field">
+            <label for="maxInteractionDist">
+              Макс. дистанция до КОИБ: <span id="maxInteractionDistVal">8.0</span> м
+            </label>
+            <input id="maxInteractionDist" type="range" min="1.0" max="15.0" step="0.5" value="8.0" />
+          </div>
+          <label class="toggle-row">
+            <span>Счётчик опусканий в урну</span>
+            <input id="enableDropCounter" type="checkbox" checked />
+          </label>
+          <div class="field">
+            <label for="dropMotionThresh">
+              Чувствительность импульса руки: <span id="dropMotionThreshVal">14</span>
+            </label>
+            <input id="dropMotionThresh" type="range" min="8" max="35" step="1" value="14" />
+          </div>
+          <div class="field">
+            <label for="maxDropsPerVisit">
+              Норма опусканий за подход: <span id="maxDropsPerVisitVal">2</span>
+            </label>
+            <input id="maxDropsPerVisit" type="range" min="1" max="5" step="1" value="2" />
           </div>
         </details>
 

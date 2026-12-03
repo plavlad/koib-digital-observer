@@ -691,3 +691,102 @@ def test_lan_hub_host_ai_frame_processing() -> None:
         assert snap[0]["preview_rgb"] is not None
     finally:
         hub.stop()
+
+
+def test_camera_shake_compensation_and_full_frame_default() -> None:
+    cfg = MonitorConfig()
+    assert cfg.roi_x_pct == 0.0
+    assert cfg.roi_y_pct == 0.0
+    assert cfg.roi_w_pct == 100.0
+    assert cfg.roi_h_pct == 100.0
+    assert cfg.stabilize_camera_shake is True
+
+    cal = BaselineCalibrator(
+        BaselineConfig(
+            calibration_duration_sec=1.0,
+            min_calibration_frames=3,
+            stabilize_camera_shake=True,
+        )
+    )
+    rng = np.random.default_rng(42)
+    ys, xs = np.mgrid[0:240, 0:320]
+    pattern = (
+        120
+        + 28 * np.sin(xs / 9.0) * np.cos(ys / 11.0)
+        + rng.normal(0, 1.5, (240, 320))
+    )
+    base_gray = np.clip(pattern, 0, 255).astype(np.uint8)
+    base_bgr = np.repeat(base_gray[:, :, None], 3, axis=2)
+
+    cal.start_calibration()
+    for t in (0.0, 0.4, 0.8, 1.1):
+        cal.process_frame(base_bgr, t, (0.0, 0.0, 100.0, 100.0))
+    assert cal.is_calibrated
+
+    # Simulate physical camera/table shake of 6 px horizontally and 3 px vertically
+    shaken_bgr = np.roll(base_bgr, shift=(3, 6), axis=(0, 1))
+    res = cal.process_frame(shaken_bgr, 1.5, (0.0, 0.0, 100.0, 100.0))
+    shift_mag = (res.shake_shift_px[0] ** 2 + res.shake_shift_px[1] ** 2) ** 0.5
+    assert shift_mag >= 1.5
+    assert not res.is_occupied
+    assert res.roi_diff_pct < 3.0
+
+
+def test_distance_estimation_drop_counter_and_repeat_2nd_visit() -> None:
+    monitor = KoibMonitor(
+        MonitorConfig(
+            camera_vfov_deg=55.0,
+            max_interaction_distance_m=8.0,
+            enable_drop_counter=True,
+            drop_motion_threshold=12.0,
+            max_drops_per_visit=1,
+            enable_appearance_check=True,
+            appearance_repeat_threshold=2,
+            flicker_grace_sec=1.5,
+        )
+    )
+
+    near_det = Detection(track_id=1, x1=200, y1=80, x2=420, y2=475, conf=0.9)
+    far_det = Detection(track_id=2, x1=300, y1=220, x2=330, y2=280, conf=0.9)
+    d_near = monitor.estimate_distance_m(near_det, 640, 480)
+    d_far = monitor.estimate_distance_m(far_det, 640, 480)
+    assert d_near < d_far
+    assert 0.5 <= d_near <= 2.2
+
+    # First visit wearing navy jacket + trousers (shifted slightly for 2nd visit test)
+    frame_a = np.full((480, 640, 3), 210, dtype=np.uint8)
+    frame_a[160:300, 240:380] = (150, 50, 35)  # Blue/navy upper in BGR
+    frame_a[300:460, 250:370] = (45, 45, 50)
+    det_v1 = [Detection(track_id=10, x1=230, y1=110, x2=390, y2=465, conf=0.9)]
+
+    monitor.update(0.0, 640, 480, det_v1, 160.0, 35.0, anon_frame_bgr=frame_a)
+    # Pulse #1 inside lower hand/drop zone (y around 320..440)
+    frame_pulse1 = frame_a.copy()
+    frame_pulse1[320:420, 255:365] = 250
+    monitor.update(1.0, 640, 480, det_v1, 160.0, 35.0, anon_frame_bgr=frame_pulse1)
+    # Two quiet frames so diff drops to 0 and hysteresis re-arms
+    monitor.update(2.0, 640, 480, det_v1, 160.0, 35.0, anon_frame_bgr=frame_a)
+    monitor.update(2.3, 640, 480, det_v1, 160.0, 35.0, anon_frame_bgr=frame_a)
+    # Pulse #2 (> max_drops_per_visit=1 -> triggers multiple-drop anomaly)
+    monitor.update(3.2, 640, 480, det_v1, 160.0, 35.0, anon_frame_bgr=frame_pulse1)
+
+    assert monitor.total_drops >= 2
+    assert any(
+        ev.anomaly_type == "Множественное опускание в урну за подход"
+        for ev in monitor.events
+    )
+
+    # Person leaves for > flicker_grace_sec + min_visit_gap_sec
+    monitor.update(6.0, 640, 480, [], 160.0, 10.0, anon_frame_bgr=frame_a)
+
+    # Same clothing returns with slightly shifted brightness/color & new track ID -> repeat alert on 2nd visit
+    frame_b = np.clip(frame_a.astype(np.int16) + 12, 0, 255).astype(np.uint8)
+    det_v2 = [Detection(track_id=25, x1=235, y1=115, x2=395, y2=468, conf=0.9)]
+    monitor.update(8.0, 640, 480, det_v2, 165.0, 35.0, anon_frame_bgr=frame_b)
+
+    assert any(
+        ev.anomaly_type == "Повторный схожий силуэт у КОИБ"
+        for ev in monitor.events
+    )
+    assert monitor.last_nearest_distance_m is not None
+

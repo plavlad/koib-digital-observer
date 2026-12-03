@@ -1,4 +1,4 @@
-"""Stabilized empty-scene ('zero') calibration and lighting-invariant object detector."""
+"""Stabilized empty-scene ('zero') calibration, shake compensation, and object detector."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import numpy as np
 
 @dataclass
 class BaselineConfig:
-    """Parameters for empty-scene calibration and object-only divergence detection."""
+    """Parameters for empty-scene calibration, shake compensation, and object detection."""
 
     calibration_duration_sec: float = 3.0
     min_calibration_frames: int = 5
@@ -20,6 +20,8 @@ class BaselineConfig:
     work_width: int = 160
     work_height: int = 120
     ignore_lighting_changes: bool = True
+    stabilize_camera_shake: bool = True
+    max_shake_shift_px: float = 12.0
     min_object_blob_pct: float = 3.0
     structure_refl_threshold: float = 16.0
     structure_grad_threshold: float = 18.0
@@ -38,6 +40,7 @@ class BaselineDiffResult:
     diff_mask_roi: np.ndarray | None = None
     object_blob_count: int = 0
     largest_blob_pct: float = 0.0
+    shake_shift_px: tuple[float, float] = (0.0, 0.0)
 
 
 @dataclass
@@ -49,6 +52,7 @@ class BaselineCalibrator:
     is_calibrating: bool = False
     _samples: list[np.ndarray] = field(default_factory=list)
     _calibration_start_ts: float | None = None
+    _hanning_win: np.ndarray | None = None
 
     @property
     def is_calibrated(self) -> bool:
@@ -93,13 +97,48 @@ class BaselineCalibrator:
         ry2 = max(ry1 + 1, min(h_tot, ry1 + max(1, int(round(h_tot * (h_pct / 100.0))))))
         return rx1, ry1, rx2, ry2
 
+    def _align_camera_shake(
+        self, cur_gray: np.ndarray, base_gray: np.ndarray
+    ) -> tuple[np.ndarray, tuple[float, float]]:
+        """Compensate camera shake via sub-pixel phase correlation + affine translation."""
+        h, w = base_gray.shape[:2]
+        if self._hanning_win is None or self._hanning_win.shape != (h, w):
+            self._hanning_win = cv2.createHanningWindow((w, h), cv2.CV_32F)
+
+        cur_f = cur_gray.astype(np.float32)
+        base_f = base_gray.astype(np.float32)
+        # Subtract mean so global brightness shifts do not affect phase correlation
+        cur_zero = cur_f - float(cur_f.mean())
+        base_zero = base_f - float(base_f.mean())
+
+        if float(cur_zero.std()) < 1.5 or float(base_zero.std()) < 1.5:
+            return cur_gray, (0.0, 0.0)
+
+        (dx, dy), response = cv2.phaseCorrelate(base_zero, cur_zero, self._hanning_win)
+        max_shift = float(self.config.max_shake_shift_px)
+        if response < 0.08 or abs(dx) > max_shift or abs(dy) > max_shift:
+            return cur_gray, (0.0, 0.0)
+
+        if abs(dx) < 0.25 and abs(dy) < 0.25:
+            return cur_gray, (float(dx), float(dy))
+
+        mat = np.float32([[1.0, 0.0, -dx], [0.0, 1.0, -dy]])
+        aligned = cv2.warpAffine(
+            cur_gray,
+            mat,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        return aligned, (float(dx), float(dy))
+
     def _normalize_illumination(
         self,
         cur_gray: np.ndarray,
         base_gray: np.ndarray,
         roi_bounds: tuple[int, int, int, int],
     ) -> np.ndarray:
-        """Match global brightness & contrast to baseline using reference pixels outside ROI."""
+        """Match global brightness & contrast to baseline using robust scene statistics."""
         cur = cur_gray.astype(np.float32)
         base = base_gray.astype(np.float32)
 
@@ -126,16 +165,34 @@ class BaselineCalibrator:
 
         return np.clip(cur_norm, 0.0, 255.0).astype(np.float32)
 
+    @staticmethod
+    def _min_3x3_neighbor_diff(cur_norm: np.ndarray, base_f: np.ndarray) -> np.ndarray:
+        """Compute minimum absolute diff in a 3x3 pixel neighborhood to absorb residual 1px jitter."""
+        h, w = base_f.shape
+        padded = np.pad(base_f, ((1, 1), (1, 1)), mode="edge")
+        min_diff = np.abs(cur_norm - base_f)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                shifted = padded[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+                min_diff = np.minimum(min_diff, np.abs(cur_norm - shifted))
+        return min_diff
+
     def _object_mask_roi(
         self,
         cur_norm: np.ndarray,
         base_gray: np.ndarray,
         roi_bounds: tuple[int, int, int, int],
     ) -> tuple[np.ndarray, float, float, int, float]:
-        """Extract connected physical object blobs inside ROI while ignoring lighting shifts."""
+        """Extract connected physical object blobs inside ROI while ignoring lighting/shake."""
         rx1, ry1, rx2, ry2 = roi_bounds
         base_f = base_gray.astype(np.float32)
-        norm_diff = np.abs(cur_norm - base_f)
+        if self.config.stabilize_camera_shake:
+            norm_diff = self._min_3x3_neighbor_diff(cur_norm, base_f)
+        else:
+            norm_diff = np.abs(cur_norm - base_f)
+
         norm_diff_roi = norm_diff[ry1:ry2, rx1:rx2]
         mean_abs_diff = float(norm_diff_roi.mean())
 
@@ -218,6 +275,8 @@ class BaselineCalibrator:
                 self._calibration_start_ts = float(timestamp_sec)
 
             sample = self._prepare_lowres_gray(frame_bgr)
+            if self.config.stabilize_camera_shake and self._samples:
+                sample, _ = self._align_camera_shake(sample, self._samples[0])
             self._samples.append(sample)
 
             elapsed = max(0.0, float(timestamp_sec) - self._calibration_start_ts)
@@ -276,6 +335,10 @@ class BaselineCalibrator:
             )
 
         cur_gray = self._prepare_lowres_gray(frame_bgr)
+        shake_shift = (0.0, 0.0)
+        if self.config.stabilize_camera_shake:
+            cur_gray, shake_shift = self._align_camera_shake(cur_gray, self.baseline_gray)
+
         roi_bounds = self._roi_bounds(roi_pct)
         if self.config.ignore_lighting_changes:
             cur_norm = self._normalize_illumination(
@@ -302,4 +365,5 @@ class BaselineCalibrator:
             diff_mask_roi=mask,
             object_blob_count=blob_count,
             largest_blob_pct=largest_blob_pct,
+            shake_shift_px=shake_shift,
         )

@@ -45,6 +45,7 @@ function readSettings() {
   const linkMode = camMode === "dual_angle" ? "dual_angle" : "two_koibs";
   const sourceMode = $("sourceMode").value;
 
+  const fullFrame = $("fullFrameMode").checked;
   const common = {
     dwellThresholdSec: Number($("dwellThreshold").value),
     occlusionDurationSec: Number($("occDuration").value),
@@ -58,20 +59,26 @@ function readSettings() {
     baselineOccupancyPct: Number($("baselineOccPct").value),
     showDiffOverlay: $("showDiffOverlay").checked,
     ignoreLightingChanges: $("ignoreLighting").checked,
+    stabilizeCameraShake: $("stabilizeShake").checked,
     useWallClockForLog: sourceMode !== "file",
     enableAppearanceCheck: $("enableAppearance").checked,
     appearanceRepeatThreshold: Number($("repeatThreshold").value),
     appearanceTtlMin: Number($("appearanceTtl").value),
     appearanceSimilarityThreshold: Number($("appearanceSim").value),
+    cameraVfovDeg: Number($("cameraVfov").value),
+    maxInteractionDistanceM: Number($("maxInteractionDist").value),
+    enableDropCounter: $("enableDropCounter").checked,
+    dropMotionThreshold: Number($("dropMotionThresh").value),
+    maxDropsPerVisit: Number($("maxDropsPerVisit").value),
   };
 
   Object.assign(monitor1.config, common, {
     cameraName: "КОИБ-1",
     boothLabel: $("booth1Label").value.trim() || "кабинка 1",
-    roiXPct: Number($("roi1X").value),
-    roiYPct: Number($("roi1Y").value),
-    roiWPct: Number($("roi1W").value),
-    roiHPct: Number($("roi1H").value),
+    roiXPct: fullFrame ? 0.0 : Number($("roi1X").value),
+    roiYPct: fullFrame ? 0.0 : Number($("roi1Y").value),
+    roiWPct: fullFrame ? 100.0 : Number($("roi1W").value),
+    roiHPct: fullFrame ? 100.0 : Number($("roi1H").value),
   });
   Object.assign(monitor2.config, common, {
     cameraName: "КОИБ-2",
@@ -128,6 +135,10 @@ function bindSliderLabels() {
     ["repeatThreshold", "repeatThresholdVal"],
     ["appearanceTtl", "appearanceTtlVal"],
     ["appearanceSim", "appearanceSimVal"],
+    ["cameraVfov", "cameraVfovVal"],
+    ["maxInteractionDist", "maxInteractionDistVal"],
+    ["dropMotionThresh", "dropMotionThreshVal"],
+    ["maxDropsPerVisit", "maxDropsPerVisitVal"],
   ];
   for (const [inputId, spanId] of pairs) {
     const el = $(inputId);
@@ -138,6 +149,11 @@ function bindSliderLabels() {
       refreshAnalytics();
     });
   }
+  $("fullFrameMode").addEventListener("change", () => {
+    $("roi1SlidersWrap").classList.toggle("hidden", $("fullFrameMode").checked);
+    readSettings();
+    refreshAnalytics();
+  });
   $("sourceMode").addEventListener("change", () => {
     $("filePickerWrap").classList.toggle("hidden", $("sourceMode").value !== "file");
   });
@@ -145,16 +161,20 @@ function bindSliderLabels() {
     const isDual = $("camMode").value !== "single";
     $("booth2Wrap").classList.toggle("hidden", !isDual);
     $("roi2Wrap").classList.toggle("hidden", !isDual);
-    if (isDual && Number($("roi1X").value) === 25 && Number($("roi1W").value) === 50) {
-      $("roi1X").value = "5";
-      $("roi1W").value = "42";
-      $("roi1XVal").textContent = "5";
-      $("roi1WVal").textContent = "42";
+    if (isDual) {
+      $("fullFrameMode").checked = false;
+      $("roi1SlidersWrap").classList.remove("hidden");
+      if (Number($("roi1W").value) === 100) {
+        $("roi1X").value = "5";
+        $("roi1W").value = "42";
+        $("roi1XVal").textContent = "5";
+        $("roi1WVal").textContent = "42";
+      }
     }
     readSettings();
     refreshAnalytics();
   });
-  ["protocolBallots", "ballotsPerVoter", "booth1Label", "booth2Label", "ignoreLighting", "silhouetteMode", "showDiffOverlay", "enableAppearance", "lanEnabled", "lanNodeName", "lanHostUrl", "lanPin", "lanProcMode"].forEach((id) => {
+  ["protocolBallots", "ballotsPerVoter", "booth1Label", "booth2Label", "ignoreLighting", "stabilizeShake", "enableDropCounter", "silhouetteMode", "showDiffOverlay", "enableAppearance", "lanEnabled", "lanNodeName", "lanHostUrl", "lanPin", "lanProcMode"].forEach((id) => {
     $(id).addEventListener("change", () => {
       readSettings();
       refreshAnalytics();
@@ -206,6 +226,7 @@ function getSummaryAndState() {
         : "Тыльная камера",
     cameraMode: s.isDual ? "2 зоны (связка КОИБ-1 + КОИБ-2)" : "1 зона (КОИБ-1)",
     approaches: observed,
+    totalDrops: monitor1.totalDrops + (s.isDual ? monitor2.totalDrops : 0),
     protocolBallots: s.protocolBallots,
     ballotsPerVoter: s.ballotsPerVoter,
     lastTimecode: lastTc,
@@ -214,8 +235,13 @@ function getSummaryAndState() {
 }
 
 function refreshAnalytics() {
-  const { s, dualSum, reconciliation, fullEvents, logEntries } = getSummaryAndState();
+  const { s, dualSum, reconciliation, fullEvents, logEntries, summary } = getSummaryAndState();
   $("kpiApproaches").textContent = String(reconciliation.observedApproaches);
+  $("kpiDrops").textContent = String(summary.totalDrops);
+  $("kpiDistance").textContent =
+    monitor1.lastNearestDistanceM !== null
+      ? `~${monitor1.lastNearestDistanceM.toFixed(1)} м`
+      : "—";
   $("kpiAnomalies").textContent = String(fullEvents.length);
   $("kpiExpected").textContent = reconciliation.expectedVoters.toFixed(1);
 
@@ -300,28 +326,48 @@ function drawOverlay(anonRgba, w, h, monitor, detections, dwells, tsSec, isSecon
     ? "#f59e0b"
     : "#22c55e";
 
-  ctx.fillStyle = alert
-    ? "rgba(239, 68, 68, 0.2)"
-    : baseRes && baseRes.isOccupied
-    ? "rgba(245, 158, 11, 0.2)"
-    : "rgba(34, 197, 94, 0.2)";
-  ctx.fillRect(rx1, ry1, rx2 - rx1, ry2 - ry1);
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 3;
-  ctx.strokeRect(rx1, ry1, rx2 - rx1, ry2 - ry1);
+  const fullFrame =
+    monitor.config.roiXPct <= 0.1 &&
+    monitor.config.roiYPct <= 0.1 &&
+    monitor.config.roiWPct >= 99.9 &&
+    monitor.config.roiHPct >= 99.9;
+  if (!fullFrame) {
+    ctx.fillStyle = alert
+      ? "rgba(239, 68, 68, 0.2)"
+      : baseRes && baseRes.isOccupied
+      ? "rgba(245, 158, 11, 0.2)"
+      : "rgba(34, 197, 94, 0.2)";
+    ctx.fillRect(rx1, ry1, rx2 - rx1, ry2 - ry1);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.strokeRect(rx1, ry1, rx2 - rx1, ry2 - ry1);
+  } else {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(2, 30, w - 4, h - 32);
+  }
 
   ctx.font = "bold 14px sans-serif";
   ctx.fillStyle = color;
   const diffTxt =
     baseRes && baseRes.isCalibrated ? ` | ${baseRes.roiDiffPct.toFixed(1)}%` : "";
-  ctx.fillText(`${monitor.config.cameraName}${diffTxt}`, rx1 + 6, Math.max(46, ry1 + 20));
+  const shakeTxt =
+    baseRes && baseRes.shakeShiftPx && baseRes.shakeShiftPx >= 0.7
+      ? ` · ↕${baseRes.shakeShiftPx.toFixed(1)}px`
+      : "";
+  ctx.fillText(
+    `${fullFrame ? "ВЕСЬ КАДР" : monitor.config.cameraName}${diffTxt}${shakeTxt}`,
+    fullFrame ? 10 : rx1 + 6,
+    fullFrame ? 48 : Math.max(46, ry1 + 20)
+  );
 
   if (!isSecondary) {
     for (const det of detections) {
       const inRoi = dwells.has(det.trackId);
       const dwell = dwells.get(det.trackId) || 0;
+      const meta = monitor.lastDetMeta.get(det.trackId);
       const boxCol =
-        dwell >= monitor.config.dwellThresholdSec
+        dwell >= monitor.config.dwellThresholdSec || (meta && meta.repeatAlert)
           ? "#ef4444"
           : inRoi
           ? "#f59e0b"
@@ -330,7 +376,12 @@ function drawOverlay(anonRgba, w, h, monitor, detections, dwells, tsSec, isSecon
       ctx.lineWidth = 2;
       ctx.strokeRect(det.x1, det.y1, det.x2 - det.x1, det.y2 - det.y1);
       ctx.fillStyle = boxCol;
-      const lbl = inRoi ? `ID:${det.trackId} ${dwell.toFixed(1)}s` : `ID:${det.trackId}`;
+      const distTxt = meta && meta.distanceM ? ` ~${meta.distanceM.toFixed(1)}м` : "";
+      const dropTxt = meta && meta.dropCount > 0 ? ` · Д:${meta.dropCount}` : "";
+      const repTxt = meta && meta.repeatAlert ? ` [ПОВТОР x${meta.repeatCount}]` : "";
+      const lbl = inRoi
+        ? `ID:${det.trackId}${distTxt}${dropTxt} ${dwell.toFixed(1)}s${repTxt}`
+        : `ID:${det.trackId} >${monitor.config.maxInteractionDistanceM.toFixed(1)}м`;
       ctx.fillText(lbl, det.x1 + 4, Math.max(18, det.y1 - 6));
     }
 

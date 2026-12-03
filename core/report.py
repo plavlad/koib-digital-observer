@@ -94,6 +94,8 @@ def generate_csv_report(
     if summary.get("calibration_status"):
         buf.write(f"# Калибровка пустой сцены: {summary['calibration_status']}\n")
     buf.write(f"# Всего подходов к КОИБ: {summary.get('approaches', 0)}\n")
+    if "total_drops" in summary:
+        buf.write(f"# Оценочно опусканий в урну: {summary['total_drops']}\n")
     if "approaches_cam1" in summary and "approaches_cam2" in summary:
         buf.write(
             f"# Подходы по камерам: КОИБ-1={summary['approaches_cam1']}, "
@@ -145,6 +147,8 @@ def generate_txt_report(
             f"- Уникальных подходов к зоне КОИБ: {summary.get('approaches', 0)}",
         ]
     )
+    if "total_drops" in summary:
+        lines.append(f"- Оценочно опусканий в урну:       {summary['total_drops']}")
     if "approaches_cam1" in summary and "approaches_cam2" in summary:
         lines.append(
             f"- Подходы по камерам:              КОИБ-1={summary['approaches_cam1']}, "

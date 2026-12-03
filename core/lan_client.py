@@ -170,6 +170,11 @@ class LanNodeClient:
             "use_wall_clock_for_log": bool(config.use_wall_clock_for_log),
             "show_diff_overlay": bool(config.show_diff_overlay),
             "ignore_lighting_changes": bool(config.ignore_lighting_changes),
+            "stabilize_camera_shake": bool(config.stabilize_camera_shake),
+            "camera_vfov_deg": float(config.camera_vfov_deg),
+            "max_interaction_distance_m": float(config.max_interaction_distance_m),
+            "enable_drop_counter": bool(config.enable_drop_counter),
+            "max_drops_per_visit": int(config.max_drops_per_visit),
             "frame_jpeg_b64": b64,
         }
         ok, resp = self._request_json("POST", "/api/node/frame", payload)

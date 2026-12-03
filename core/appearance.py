@@ -14,9 +14,9 @@ class AppearanceConfig:
 
     enabled: bool = True
     ttl_sec: float = 600.0
-    repeat_threshold: int = 3
-    similarity_threshold: float = 0.78
-    min_visit_gap_sec: float = 3.0
+    repeat_threshold: int = 2
+    similarity_threshold: float = 0.68
+    min_visit_gap_sec: float = 1.5
 
 
 @dataclass
@@ -65,6 +65,20 @@ def _norm_hist(hist: np.ndarray) -> np.ndarray:
     return arr
 
 
+def _smooth_2d_hist(hist: np.ndarray) -> np.ndarray:
+    """Apply gentle 3x3 smoothing so small white-balance hue/sat shifts still overlap."""
+    smoothed = cv2.GaussianBlur(hist.astype(np.float32), (3, 3), 0.65)
+    return _norm_hist(smoothed)
+
+
+def _smooth_1d_hist(hist: np.ndarray) -> np.ndarray:
+    arr = hist.flatten().astype(np.float32)
+    kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
+    padded = np.pad(arr, (1, 1), mode="edge")
+    smoothed = np.convolve(padded, kernel, mode="valid")
+    return _norm_hist(smoothed)
+
+
 def _hist_intersection(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.minimum(a, b).sum())
 
@@ -76,9 +90,10 @@ def extract_silhouette_signature(
     x2: int,
     y2: int,
 ) -> SilhouetteSignature | None:
-    """Extract non-biometric torso/legs color + height vector from an anonymized frame.
+    """Extract non-biometric clothing + geometry vector from an anonymized frame.
 
-    Strictly excludes the top 25% of the bounding box (head/face region).
+    Works reliably for both close-up webcam upper-body crops and full-body views,
+    while strictly excluding the top 25% of the bounding box (head/face region).
     """
     if anon_frame_bgr is None or anon_frame_bgr.size == 0:
         return None
@@ -102,8 +117,8 @@ def extract_silhouette_signature(
 
     ly1 = ty2
     ly2 = max(ly1 + 1, cy1 + int(round(0.95 * bh)))
-    lx1 = cx1 + int(round(0.20 * bw))
-    lx2 = max(lx1 + 1, cx1 + int(round(0.80 * bw)))
+    lx1 = cx1 + int(round(0.18 * bw))
+    lx2 = max(lx1 + 1, cx1 + int(round(0.82 * bw)))
 
     torso_bgr = anon_frame_bgr[ty1:ty2, tx1:tx2]
     legs_bgr = anon_frame_bgr[ly1:ly2, lx1:lx2]
@@ -113,15 +128,15 @@ def extract_silhouette_signature(
     torso_hsv = cv2.cvtColor(torso_bgr, cv2.COLOR_BGR2HSV)
     legs_hsv = cv2.cvtColor(legs_bgr, cv2.COLOR_BGR2HSV)
 
-    torso_hs = _norm_hist(
-        cv2.calcHist([torso_hsv], [0, 1], None, [12, 4], [0, 180, 0, 256])
+    torso_hs = _smooth_2d_hist(
+        cv2.calcHist([torso_hsv], [0, 1], None, [8, 3], [0, 180, 0, 256])
     )
-    torso_v = _norm_hist(cv2.calcHist([torso_hsv], [2], None, [4], [0, 256]))
+    torso_v = _smooth_1d_hist(cv2.calcHist([torso_hsv], [2], None, [4], [0, 256]))
 
-    legs_hs = _norm_hist(
-        cv2.calcHist([legs_hsv], [0, 1], None, [12, 4], [0, 180, 0, 256])
+    legs_hs = _smooth_2d_hist(
+        cv2.calcHist([legs_hsv], [0, 1], None, [8, 3], [0, 180, 0, 256])
     )
-    legs_v = _norm_hist(cv2.calcHist([legs_hsv], [2], None, [4], [0, 256]))
+    legs_v = _smooth_1d_hist(cv2.calcHist([legs_hsv], [2], None, [4], [0, 256]))
 
     mean_sat = float(
         0.5 * (float(torso_hsv[:, :, 1].mean()) + float(legs_hsv[:, :, 1].mean()))
@@ -144,26 +159,34 @@ def extract_silhouette_signature(
 
 def signature_similarity(a: SilhouetteSignature, b: SilhouetteSignature) -> float:
     """Compute similarity in [0.0, 1.0] between two clothing/geometry signatures."""
-    torso_sim = 0.72 * _hist_intersection(
-        a.torso_hs, b.torso_hs
-    ) + 0.28 * _hist_intersection(a.torso_v, b.torso_v)
-    legs_sim = 0.70 * _hist_intersection(
-        a.legs_hs, b.legs_hs
-    ) + 0.30 * _hist_intersection(a.legs_v, b.legs_v)
+    if a.is_achromatic and b.is_achromatic:
+        torso_sim = 0.45 * _hist_intersection(
+            a.torso_hs, b.torso_hs
+        ) + 0.55 * _hist_intersection(a.torso_v, b.torso_v)
+        legs_sim = 0.45 * _hist_intersection(
+            a.legs_hs, b.legs_hs
+        ) + 0.55 * _hist_intersection(a.legs_v, b.legs_v)
+    else:
+        torso_sim = 0.72 * _hist_intersection(
+            a.torso_hs, b.torso_hs
+        ) + 0.28 * _hist_intersection(a.torso_v, b.torso_v)
+        legs_sim = 0.70 * _hist_intersection(
+            a.legs_hs, b.legs_hs
+        ) + 0.30 * _hist_intersection(a.legs_v, b.legs_v)
 
     height_sim = max(
         0.0,
-        1.0 - abs(a.rel_height - b.rel_height) / max(0.08, max(a.rel_height, b.rel_height)),
+        1.0 - abs(a.rel_height - b.rel_height) / max(0.15, max(a.rel_height, b.rel_height)),
     )
     aspect_sim = max(
         0.0,
         1.0
         - abs(a.aspect_ratio - b.aspect_ratio)
-        / max(0.25, max(a.aspect_ratio, b.aspect_ratio)),
+        / max(0.30, max(a.aspect_ratio, b.aspect_ratio)),
     )
-    geom_sim = 0.70 * height_sim + 0.30 * aspect_sim
+    geom_sim = 0.65 * height_sim + 0.35 * aspect_sim
 
-    return float(0.50 * torso_sim + 0.30 * legs_sim + 0.20 * geom_sim)
+    return min(1.0, float(0.50 * torso_sim + 0.30 * legs_sim + 0.20 * geom_sim))
 
 
 @dataclass
@@ -192,6 +215,22 @@ class EphemeralSilhouetteMemory:
             c for c in self._clusters if (float(now_ts) - c.last_visit_ts) <= ttl
         ]
         return before - len(self._clusters)
+
+    def refine_cluster(self, cluster_id: int, signature: SilhouetteSignature) -> None:
+        """Refine an existing cluster signature once a person's framing settles."""
+        for cluster in self._clusters:
+            if cluster.cluster_id == cluster_id:
+                old_s = cluster.signature
+                cluster.signature = SilhouetteSignature(
+                    torso_hs=_norm_hist(0.60 * old_s.torso_hs + 0.40 * signature.torso_hs),
+                    torso_v=_norm_hist(0.60 * old_s.torso_v + 0.40 * signature.torso_v),
+                    legs_hs=_norm_hist(0.60 * old_s.legs_hs + 0.40 * signature.legs_hs),
+                    legs_v=_norm_hist(0.60 * old_s.legs_v + 0.40 * signature.legs_v),
+                    rel_height=0.60 * old_s.rel_height + 0.40 * signature.rel_height,
+                    aspect_ratio=0.60 * old_s.aspect_ratio + 0.40 * signature.aspect_ratio,
+                    is_achromatic=old_s.is_achromatic and signature.is_achromatic,
+                )
+                return
 
     def register_visit(
         self,

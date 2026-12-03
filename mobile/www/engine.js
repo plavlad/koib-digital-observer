@@ -235,6 +235,8 @@ export class BaselineCalibrator {
       workWidth: 160,
       workHeight: 120,
       ignoreLightingChanges: true,
+      stabilizeCameraShake: true,
+      maxShakeShiftPx: 8,
       minObjectBlobPct: 3.0,
       structureReflThreshold: 16.0,
       structureGradThreshold: 18.0,
@@ -290,6 +292,76 @@ export class BaselineCalibrator {
       Math.min(hTot, ry1 + Math.max(1, Math.round((hTot * hp) / 100)))
     );
     return [rx1, ry1, rx2, ry2];
+  }
+
+  _alignCameraShake(cur, base) {
+    const w = this.config.workWidth;
+    const h = this.config.workHeight;
+    const maxShift = Math.max(0, Math.min(16, Math.round(this.config.maxShakeShiftPx || 0)));
+    if (maxShift === 0 || w < 24 || h < 24) {
+      return { aligned: cur, shiftPx: 0 };
+    }
+
+    const evalShift = (dx, dy) => {
+      let sum = 0;
+      let cnt = 0;
+      for (let y = maxShift; y < h - maxShift; y += 2) {
+        for (let x = maxShift; x < w - maxShift; x += 2) {
+          const sx = x - dx;
+          const sy = y - dy;
+          if (sx >= 0 && sx < w && sy >= 0 && sy < h) {
+            sum += Math.abs(cur[sy * w + sx] - base[y * w + x]);
+            cnt++;
+          }
+        }
+      }
+      return cnt > 0 ? sum / cnt : 1e9;
+    };
+
+    const zeroMad = evalShift(0, 0);
+    let bestDx = 0;
+    let bestDy = 0;
+    let bestMad = zeroMad;
+
+    // Coarse-to-fine integer shift estimation (~1ms for 160x120)
+    for (let dy = -maxShift; dy <= maxShift; dy += 2) {
+      for (let dx = -maxShift; dx <= maxShift; dx += 2) {
+        const mad = evalShift(dx, dy);
+        if (mad < bestMad) {
+          bestMad = mad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+    const cDx = bestDx;
+    const cDy = bestDy;
+    for (let dy = Math.max(-maxShift, cDy - 1); dy <= Math.min(maxShift, cDy + 1); dy++) {
+      for (let dx = Math.max(-maxShift, cDx - 1); dx <= Math.min(maxShift, cDx + 1); dx++) {
+        const mad = evalShift(dx, dy);
+        if (mad < bestMad) {
+          bestMad = mad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+
+    const shiftPx = Math.hypot(bestDx, bestDy);
+    // Apply alignment when displacement is non-trivial and meaningfully reduces error
+    if (shiftPx < 0.7 || bestMad > zeroMad * 0.92) {
+      return { aligned: cur, shiftPx: 0 };
+    }
+
+    const aligned = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const sy = Math.max(0, Math.min(h - 1, y - bestDy));
+      for (let x = 0; x < w; x++) {
+        const sx = Math.max(0, Math.min(w - 1, x - bestDx));
+        aligned[y * w + x] = cur[sy * w + sx];
+      }
+    }
+    return { aligned, shiftPx };
   }
 
   _normalizeIllumination(cur, base, roiBounds) {
@@ -404,7 +476,14 @@ export class BaselineCalibrator {
 
     const w = this.config.workWidth;
     const h = this.config.workHeight;
-    const curGray = this._prepareLowresGray(rgba, width, height);
+    const curRaw = this._prepareLowresGray(rgba, width, height);
+    let curGray = curRaw;
+    let shakeShiftPx = 0.0;
+    if (this.config.stabilizeCameraShake) {
+      const alignedRes = this._alignCameraShake(curRaw, this.baselineGray);
+      curGray = alignedRes.aligned;
+      shakeShiftPx = alignedRes.shiftPx;
+    }
     const roiBounds = this._roiBounds(roiPct);
     const [rx1, ry1, rx2, ry2] = roiBounds;
     const curNorm = this.config.ignoreLightingChanges
@@ -428,19 +507,44 @@ export class BaselineCalibrator {
 
     const roiBin = new Uint8Array(roiW * roiH);
     let diffSum = 0;
+    const useShakeTolerance = Boolean(this.config.stabilizeCameraShake);
     for (let y = ry1; y < ry2; y++) {
       for (let x = rx1; x < rx2; x++) {
         const i = y * w + x;
-        const absD = Math.abs(curNorm[i] - this.baselineGray[i]);
+        let absD = Math.abs(curNorm[i] - this.baselineGray[i]);
+        if (useShakeTolerance && absD > 0) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const ny = Math.max(0, Math.min(h - 1, y + oy));
+            for (let ox = -1; ox <= 1; ox++) {
+              const nx = Math.max(0, Math.min(w - 1, x + ox));
+              const cand = Math.abs(curNorm[i] - this.baselineGray[ny * w + nx]);
+              if (cand < absD) absD = cand;
+            }
+          }
+        }
         diffSum += absD;
         let fg = absD >= this.config.diffPixelThreshold;
         if (fg && this.config.ignoreLightingChanges) {
           const rCur = Math.log1p(Math.max(0, curNorm[i])) - Math.log1p(Math.max(0, illumCur[i]));
-          const rBase =
+          const rBase0 =
             Math.log1p(Math.max(0, this.baselineGray[i])) -
             Math.log1p(Math.max(0, illumBase[i]));
-          const reflDiff = Math.abs(rCur - rBase) * 255.0;
-          const gradDiff = Math.abs(gradCur[i] - gradBase[i]);
+          let reflDiff = Math.abs(rCur - rBase0) * 255.0;
+          let gradDiff = Math.abs(gradCur[i] - gradBase[i]);
+          if (useShakeTolerance) {
+            for (let oy = -1; oy <= 1; oy++) {
+              const ny = Math.max(0, Math.min(h - 1, y + oy));
+              for (let ox = -1; ox <= 1; ox++) {
+                const nx = Math.max(0, Math.min(w - 1, x + ox));
+                const nb = ny * w + nx;
+                const rNb =
+                  Math.log1p(Math.max(0, this.baselineGray[nb])) -
+                  Math.log1p(Math.max(0, illumBase[nb]));
+                reflDiff = Math.min(reflDiff, Math.abs(rCur - rNb) * 255.0);
+                gradDiff = Math.min(gradDiff, Math.abs(gradCur[i] - gradBase[nb]));
+              }
+            }
+          }
           fg =
             reflDiff >= this.config.structureReflThreshold ||
             gradDiff >= this.config.structureGradThreshold;
@@ -535,6 +639,7 @@ export class BaselineCalibrator {
       isOccupied: blobCount > 0 && roiDiffPct >= this.config.occupancyThresholdPct,
       diffMaskRoi: cleanMaskFull,
       objectBlobCount: blobCount,
+      shakeShiftPx,
     };
   }
 }
@@ -574,6 +679,34 @@ function histIntersection(a, b) {
   return s;
 }
 
+function smooth1dHist(arr) {
+  const n = arr.length;
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const prev = i > 0 ? arr[i - 1] : arr[0];
+    const next = i + 1 < n ? arr[i + 1] : arr[n - 1];
+    out[i] = 0.2 * prev + 0.6 * arr[i] + 0.2 * next;
+  }
+  return normVec(out);
+}
+
+function smooth2dHsHist(arr, hBins, sBins) {
+  const out = new Float32Array(hBins * sBins);
+  for (let h = 0; h < hBins; h++) {
+    const hPrev = (h - 1 + hBins) % hBins;
+    const hNext = (h + 1) % hBins;
+    for (let s = 0; s < sBins; s++) {
+      const c = arr[h * sBins + s];
+      const l = arr[hPrev * sBins + s];
+      const r = arr[hNext * sBins + s];
+      const d = s > 0 ? arr[h * sBins + (s - 1)] : c;
+      const u = s + 1 < sBins ? arr[h * sBins + (s + 1)] : c;
+      out[h * sBins + s] = 0.52 * c + 0.14 * l + 0.14 * r + 0.10 * d + 0.10 * u;
+    }
+  }
+  return normVec(out);
+}
+
 export function extractSilhouetteSignature(rgba, width, height, x1, y1, x2, y2) {
   const cx1 = Math.max(0, Math.min(width - 1, Math.round(x1)));
   const cy1 = Math.max(0, Math.min(height - 1, Math.round(y1)));
@@ -584,7 +717,7 @@ export function extractSilhouetteSignature(rgba, width, height, x1, y1, x2, y2) 
   if (bw < 12 || bh < 24) return null;
 
   const sampleRegion = (rx1, ry1, rx2, ry2) => {
-    const hs = new Float32Array(48); // 12 H x 4 S
+    const hs = new Float32Array(24); // 8 H x 3 S
     const vh = new Float32Array(4);
     let satSum = 0;
     let cnt = 0;
@@ -592,18 +725,18 @@ export function extractSilhouetteSignature(rgba, width, height, x1, y1, x2, y2) 
       for (let x = rx1; x < rx2; x++) {
         const i = (y * width + x) * 4;
         const [h, s, v] = rgbToHsv(rgba[i], rgba[i + 1], rgba[i + 2]);
-        const hb = Math.min(11, Math.floor((h / 180) * 12));
-        const sb = Math.min(3, Math.floor((s / 256) * 4));
+        const hb = Math.min(7, Math.floor((h / 180) * 8));
+        const sb = Math.min(2, Math.floor((s / 256) * 3));
         const vb = Math.min(3, Math.floor((v / 256) * 4));
-        hs[hb * 4 + sb] += 1;
+        hs[hb * 3 + sb] += 1;
         vh[vb] += 1;
         satSum += s;
         cnt++;
       }
     }
     return {
-      hs: normVec(hs),
-      v: normVec(vh),
+      hs: smooth2dHsHist(normVec(hs), 8, 3),
+      v: smooth1dHist(normVec(vh)),
       meanSat: satSum / Math.max(1, cnt),
     };
   };
@@ -635,25 +768,28 @@ export function extractSilhouetteSignature(rgba, width, height, x1, y1, x2, y2) 
 }
 
 export function signatureSimilarity(a, b) {
+  const achrom = a.isAchromatic || b.isAchromatic;
+  const hsW = achrom ? 0.45 : 0.65;
+  const vW = achrom ? 0.55 : 0.35;
   const torsoSim =
-    0.72 * histIntersection(a.torsoHs, b.torsoHs) +
-    0.28 * histIntersection(a.torsoV, b.torsoV);
+    hsW * histIntersection(a.torsoHs, b.torsoHs) +
+    vW * histIntersection(a.torsoV, b.torsoV);
   const legsSim =
-    0.7 * histIntersection(a.legsHs, b.legsHs) +
-    0.3 * histIntersection(a.legsV, b.legsV);
+    hsW * histIntersection(a.legsHs, b.legsHs) +
+    vW * histIntersection(a.legsV, b.legsV);
   const heightSim = Math.max(
     0,
-    1 - Math.abs(a.relHeight - b.relHeight) / Math.max(0.08, Math.max(a.relHeight, b.relHeight))
+    1 - Math.abs(a.relHeight - b.relHeight) / Math.max(0.15, Math.max(a.relHeight, b.relHeight))
   );
   const aspectSim = Math.max(
     0,
     1 -
       Math.abs(a.aspectRatio - b.aspectRatio) /
-        Math.max(0.25, Math.max(a.aspectRatio, b.aspectRatio))
+        Math.max(0.30, Math.max(a.aspectRatio, b.aspectRatio))
   );
   return Math.min(
     1.0,
-    0.5 * torsoSim + 0.3 * legsSim + 0.2 * (0.7 * heightSim + 0.3 * aspectSim)
+    0.50 * torsoSim + 0.25 * legsSim + 0.25 * (0.7 * heightSim + 0.3 * aspectSim)
   );
 }
 
@@ -662,9 +798,9 @@ export class EphemeralSilhouetteMemory {
     this.config = {
       enabled: true,
       ttlSec: 600.0,
-      repeatThreshold: 3,
-      similarityThreshold: 0.78,
-      minVisitGapSec: 3.0,
+      repeatThreshold: 2,
+      similarityThreshold: 0.68,
+      minVisitGapSec: 1.5,
       ...config,
     };
     this._clusters = [];
@@ -685,6 +821,33 @@ export class EphemeralSilhouetteMemory {
     const ttl = Math.max(1, this.config.ttlSec);
     this._clusters = this._clusters.filter((c) => nowTs - c.lastVisitTs <= ttl);
     return before - this._clusters.length;
+  }
+
+  _blendSig(oldS, newS, newWeight = 0.25) {
+    const oldWeight = 1.0 - newWeight;
+    const blend = (oldArr, newArr) => {
+      const out = new Float32Array(oldArr.length);
+      for (let i = 0; i < out.length; i++) out[i] = oldWeight * oldArr[i] + newWeight * newArr[i];
+      return normVec(out);
+    };
+    return {
+      torsoHs: blend(oldS.torsoHs, newS.torsoHs),
+      torsoV: blend(oldS.torsoV, newS.torsoV),
+      legsHs: blend(oldS.legsHs, newS.legsHs),
+      legsV: blend(oldS.legsV, newS.legsV),
+      relHeight: oldWeight * oldS.relHeight + newWeight * newS.relHeight,
+      aspectRatio: oldWeight * oldS.aspectRatio + newWeight * newS.aspectRatio,
+      isAchromatic: oldS.isAchromatic && newS.isAchromatic,
+    };
+  }
+
+  refineCluster(clusterId, signature) {
+    for (const cluster of this._clusters) {
+      if (cluster.clusterId === clusterId) {
+        cluster.signature = this._blendSig(cluster.signature, signature, 0.35);
+        return;
+      }
+    }
   }
 
   registerVisit(timestampSec, trackId, signature) {
@@ -714,22 +877,8 @@ export class EphemeralSilhouetteMemory {
       best.visitCount += 1;
       best.lastVisitTs = timestampSec;
       best.trackIds.add(trackId);
-
-      const blend = (oldArr, newArr) => {
-        const out = new Float32Array(oldArr.length);
-        for (let i = 0; i < out.length; i++) out[i] = 0.75 * oldArr[i] + 0.25 * newArr[i];
-        return normVec(out);
-      };
-      const oldS = best.signature;
-      best.signature = {
-        torsoHs: blend(oldS.torsoHs, signature.torsoHs),
-        torsoV: blend(oldS.torsoV, signature.torsoV),
-        legsHs: blend(oldS.legsHs, signature.legsHs),
-        legsV: blend(oldS.legsV, signature.legsV),
-        relHeight: 0.75 * oldS.relHeight + 0.25 * signature.relHeight,
-        aspectRatio: 0.75 * oldS.aspectRatio + 0.25 * signature.aspectRatio,
-        isAchromatic: oldS.isAchromatic && signature.isAchromatic,
-      };
+      const oldAchrom = best.signature.isAchromatic;
+      best.signature = this._blendSig(best.signature, signature, 0.25);
 
       const repeatThresh = Math.max(2, this.config.repeatThreshold);
       const isRepeatAlert =
@@ -742,7 +891,7 @@ export class EphemeralSilhouetteMemory {
         similarity: bestSim,
         isNewVisit: true,
         isRepeatAlert,
-        isAchromatic: signature.isAchromatic || oldS.isAchromatic,
+        isAchromatic: signature.isAchromatic || oldAchrom,
       };
     }
 
@@ -965,10 +1114,10 @@ export class YoloOnnxDetector {
 export class KoibMonitor {
   constructor(config = {}) {
     this.config = {
-      roiXPct: 25.0,
-      roiYPct: 20.0,
-      roiWPct: 50.0,
-      roiHPct: 65.0,
+      roiXPct: 0.0,
+      roiYPct: 0.0,
+      roiWPct: 100.0,
+      roiHPct: 100.0,
       dwellThresholdSec: 15.0,
       occlusionDurationSec: 3.0,
       brightnessThreshold: 25.0,
@@ -984,11 +1133,18 @@ export class KoibMonitor {
       showDiffOverlay: false,
       boothLabel: "кабинка 1",
       ignoreLightingChanges: true,
+      stabilizeCameraShake: true,
       useWallClockForLog: false,
       enableAppearanceCheck: true,
       appearanceTtlMin: 10,
-      appearanceRepeatThreshold: 3,
-      appearanceSimilarityThreshold: 0.78,
+      appearanceRepeatThreshold: 2,
+      appearanceSimilarityThreshold: 0.68,
+      cameraVfovDeg: 55.0,
+      personHeightM: 1.7,
+      maxInteractionDistanceM: 8.0,
+      enableDropCounter: true,
+      dropMotionThreshold: 14.0,
+      maxDropsPerVisit: 2,
       ...config,
     };
     this.uniqueRoiIds = new Set();
@@ -999,6 +1155,9 @@ export class KoibMonitor {
     this.lastBaselineResult = null;
     this.untrackedBaselineApproaches = 0;
     this.currentBaselineDwellSec = 0;
+    this.totalDrops = 0;
+    this.lastNearestDistanceM = null;
+    this.lastDetMeta = new Map();
     this._visits = new Map();
     this._baselineEpisode = null;
     this._occlusionStartTs = null;
@@ -1009,6 +1168,11 @@ export class KoibMonitor {
     this._boothEnterTs = null;
     this._boothLastSeenTs = null;
     this._boothHadAnomaly = false;
+    this._boothVisitDrops = 0;
+    this._boothMultiDropAlerted = false;
+    this._prevMotionGray = null;
+    this._dropPulseActive = false;
+    this._lastDropTs = -999.0;
     this._wasCalibratedLogged = false;
     this.syncConfig();
   }
@@ -1022,6 +1186,7 @@ export class KoibMonitor {
     this.calibrator.config.diffPixelThreshold = this.config.baselineDiffPixelThreshold;
     this.calibrator.config.occupancyThresholdPct = this.config.baselineOccupancyPct;
     this.calibrator.config.ignoreLightingChanges = this.config.ignoreLightingChanges;
+    this.calibrator.config.stabilizeCameraShake = this.config.stabilizeCameraShake;
 
     this.appearanceMemory.config.enabled = this.config.enableAppearanceCheck;
     this.appearanceMemory.config.ttlSec = Math.max(1, this.config.appearanceTtlMin) * 60;
@@ -1031,6 +1196,138 @@ export class KoibMonitor {
     );
     this.appearanceMemory.config.similarityThreshold =
       this.config.appearanceSimilarityThreshold;
+    this.appearanceMemory.config.minVisitGapSec = Math.min(
+      1.5,
+      Math.max(0.5, this.config.flickerGraceSec * 0.5)
+    );
+  }
+
+  estimateDistanceM(det, frameW, frameH) {
+    const vfov = Math.max(20.0, Math.min(110.0, Number(this.config.cameraVfovDeg) || 55.0));
+    const fPx = (frameH * 0.5) / Math.tan(((vfov * 0.5) * Math.PI) / 180.0);
+    const bw = Math.max(8.0, det.x2 - det.x1);
+    const bh = Math.max(12.0, det.y2 - det.y1);
+    const distH = ((Number(this.config.personHeightM) || 1.7) * fPx) / bh;
+    let dist = distH;
+    if (det.y2 >= frameH * 0.94) {
+      const distW = (0.46 * fPx) / bw;
+      dist = Math.min(distH, distW);
+    }
+    return Number(Math.max(0.3, Math.min(15.0, dist)).toFixed(2));
+  }
+
+  _updateDropCounter(
+    timestampSec,
+    frameW,
+    frameH,
+    anonRgba,
+    roi,
+    inRangeDetections,
+    baselineOccupied
+  ) {
+    if (!this.config.enableDropCounter || !anonRgba) return;
+    const raw = downscaleRgbaToGray(anonRgba, frameW, frameH, 160, 120);
+    const gray = boxBlurGray(raw, 160, 120, 2);
+    if (!this._prevMotionGray || this._prevMotionGray.length !== gray.length) {
+      this._prevMotionGray = gray;
+      return;
+    }
+
+    const prev = this._prevMotionGray;
+    this._prevMotionGray = gray;
+
+    if (inRangeDetections.length === 0 && !baselineOccupied) {
+      this._dropPulseActive = false;
+      return;
+    }
+
+    const sx = 160.0 / Math.max(1, frameW);
+    const sy = 120.0 / Math.max(1, frameH);
+    let ix1;
+    let iy1;
+    let ix2;
+    let iy2;
+
+    if (inRangeDetections.length > 0) {
+      let bestDet = inRangeDetections[0];
+      let bestArea = -1;
+      for (const d of inRangeDetections) {
+        const a = (d.x2 - d.x1) * (d.y2 - d.y1);
+        if (a > bestArea) {
+          bestArea = a;
+          bestDet = d;
+        }
+      }
+      const bh = bestDet.y2 - bestDet.y1;
+      ix1 = Math.max(0, Math.min(159, Math.round(bestDet.x1 * sx)));
+      ix2 = Math.max(ix1 + 1, Math.min(160, Math.round(bestDet.x2 * sx)));
+      iy1 = Math.max(0, Math.min(119, Math.round((bestDet.y1 + 0.4 * bh) * sy)));
+      iy2 = Math.max(iy1 + 1, Math.min(120, Math.round(bestDet.y2 * sy)));
+    } else {
+      const [rx1, ry1, rx2, ry2] = roi;
+      ix1 = Math.max(0, Math.min(159, Math.round(rx1 * sx)));
+      ix2 = Math.max(ix1 + 1, Math.min(160, Math.round(rx2 * sx)));
+      iy1 = Math.max(0, Math.min(119, Math.round((ry1 + 0.35 * (ry2 - ry1)) * sy)));
+      iy2 = Math.max(iy1 + 1, Math.min(120, Math.round(ry2 * sy)));
+    }
+
+    const vals = [];
+    for (let y = iy1; y < iy2; y++) {
+      for (let x = ix1; x < ix2; x++) {
+        const idx = y * 160 + x;
+        vals.push(Math.abs(gray[idx] - prev[idx]));
+      }
+    }
+    if (vals.length === 0) return;
+    vals.sort((a, b) => a - b);
+    const pIdx = Math.min(vals.length - 1, Math.floor(vals.length * 0.92));
+    const pulseEnergy = vals[pIdx];
+    const thresh = Number(this.config.dropMotionThreshold) || 14.0;
+
+    if (
+      pulseEnergy >= thresh &&
+      !this._dropPulseActive &&
+      timestampSec - this._lastDropTs >= 0.9
+    ) {
+      this._dropPulseActive = true;
+      this._lastDropTs = timestampSec;
+      this.totalDrops += 1;
+      this._boothVisitDrops += 1;
+      for (const det of inRangeDetections) {
+        const v = this._visits.get(det.trackId);
+        if (v) v.dropCount += 1;
+      }
+
+      const maxNorm = Math.max(1, Math.round(this.config.maxDropsPerVisit || 2));
+      if (this._boothVisitDrops > maxNorm && !this._boothMultiDropAlerted) {
+        this._boothMultiDropAlerted = true;
+        this._boothHadAnomaly = true;
+        const distNote =
+          this.lastNearestDistanceM !== null
+            ? `, дистанция ~${this.lastNearestDistanceM.toFixed(1)} м`
+            : "";
+        const details = `За один подход зафиксировано ~${this._boothVisitDrops} опусканий при норме <= ${maxNorm}${distNote}`;
+        const objId =
+          inRangeDetections.length > 0 ? `ID-${inRangeDetections[0].trackId}` : "УРНА-ЗОНА";
+        this.events.push({
+          timecode: formatTimecode(timestampSec),
+          timestampSec,
+          anomalyType: "Множественное опускание в урну за подход",
+          objectId: objId,
+          durationSec: 0,
+          details,
+          cameraName: this.config.cameraName,
+        });
+        const tLbl = formatLogTime(timestampSec, this.config.useWallClockForLog);
+        this._appendLog(
+          timestampSec,
+          `АНОМАЛИЯ — ${tLbl} ${this.config.boothLabel}: Множественное опускание в урну за подход (${details})`,
+          true
+        );
+      }
+    } else if (pulseEnergy <= thresh * 0.45) {
+      this._dropPulseActive = false;
+    }
   }
 
   startCalibration() {
@@ -1102,6 +1399,7 @@ export class KoibMonitor {
     if (baselineResult && baselineResult.isCalibrating) {
       this._visits.clear();
       this.currentBaselineDwellSec = 0;
+      this.lastNearestDistanceM = null;
       return new Map();
     }
 
@@ -1119,14 +1417,23 @@ export class KoibMonitor {
       meanBrightness < this.config.brightnessThreshold ||
       stdDev < this.config.stdThreshold;
 
-    const [rx1, ry1, rx2, ry2] = this.getRoiRect(frameW, frameH);
+    const roi = this.getRoiRect(frameW, frameH);
+    const [rx1, ry1, rx2, ry2] = roi;
     const activeDwells = new Map();
+    const inRangeDetections = [];
+    let nearestDist = null;
+    this.lastDetMeta.clear();
 
     for (const det of detections) {
       const cx = (det.x1 + det.x2) / 2;
       const cy = (det.y1 + det.y2) / 2;
       if (cx < rx1 || cx > rx2 || cy < ry1 || cy > ry2) continue;
 
+      const distM = this.estimateDistanceM(det, frameW, frameH);
+      if (nearestDist === null || distM < nearestDist) nearestDist = distM;
+      if (distM > (Number(this.config.maxInteractionDistanceM) || 8.0)) continue;
+
+      inRangeDetections.push(det);
       this.uniqueRoiIds.add(det.trackId);
       let visit = this._visits.get(det.trackId);
       if (!visit || timestampSec - visit.lastSeenTs > this.config.flickerGraceSec) {
@@ -1138,6 +1445,10 @@ export class KoibMonitor {
           appearanceRegistered: false,
           repeatCount: 0,
           repeatAlert: false,
+          framesSeen: 0,
+          clusterId: null,
+          lastDistanceM: distM,
+          dropCount: 0,
         };
         this._visits.set(det.trackId, visit);
       } else {
@@ -1145,55 +1456,63 @@ export class KoibMonitor {
         visit.currentDwellSec = Math.max(0, timestampSec - visit.visitStartTs);
       }
 
+      visit.framesSeen += 1;
+      visit.lastDistanceM = distM;
       activeDwells.set(det.trackId, visit.currentDwellSec);
 
       if (
-        !visit.appearanceRegistered &&
         this.config.enableAppearanceCheck &&
         !this.config.silhouetteMode &&
         anonRgba
       ) {
-        const sig = extractSilhouetteSignature(
-          anonRgba,
-          frameW,
-          frameH,
-          det.x1,
-          det.y1,
-          det.x2,
-          det.y2
-        );
-        if (sig) {
-          const match = this.appearanceMemory.registerVisit(
-            timestampSec,
-            det.trackId,
-            sig
+        if (!visit.appearanceRegistered || visit.framesSeen === 5) {
+          const sig = extractSilhouetteSignature(
+            anonRgba,
+            frameW,
+            frameH,
+            det.x1,
+            det.y1,
+            det.x2,
+            det.y2
           );
-          visit.appearanceRegistered = true;
-          visit.repeatCount = match.visitCount;
-          visit.repeatAlert = match.isRepeatAlert;
-          if (match.isRepeatAlert) {
-            const achromNote = match.isAchromatic
-              ? "; тёмная/нейтральная одежда — требует проверки наблюдателем"
-              : "";
-            const details =
-              `Схожий силуэт одежды/роста (сходство ${Math.round(match.similarity * 100)}%) ` +
-              `зафиксирован ${match.visitCount}-й раз за ${this.config.appearanceTtlMin} мин (без биометрии)${achromNote}`;
-            this.events.push({
-              timecode: formatTimecode(timestampSec),
-              timestampSec,
-              anomalyType: "Повторный схожий силуэт у КОИБ",
-              objectId: `СИЛУЭТ-S${match.clusterId}`,
-              durationSec: 0,
-              details,
-              cameraName: this.config.cameraName,
-            });
-            this._boothHadAnomaly = true;
-            const tLbl = formatLogTime(timestampSec, this.config.useWallClockForLog);
-            this._appendLog(
-              timestampSec,
-              `АНОМАЛИЯ — ${tLbl} ${this.config.boothLabel}: Повторный схожий силуэт (${match.visitCount}-й подход, сходство ${Math.round(match.similarity * 100)}%)`,
-              true
-            );
+          if (sig) {
+            if (!visit.appearanceRegistered) {
+              const match = this.appearanceMemory.registerVisit(
+                timestampSec,
+                det.trackId,
+                sig
+              );
+              visit.appearanceRegistered = true;
+              visit.clusterId = match.clusterId;
+              visit.repeatCount = match.visitCount;
+              visit.repeatAlert = match.isRepeatAlert;
+              if (match.isRepeatAlert) {
+                const achromNote = match.isAchromatic
+                  ? "; тёмная/нейтральная одежда — требует проверки наблюдателем"
+                  : "";
+                const details =
+                  `Схожий силуэт одежды/роста (сходство ${Math.round(match.similarity * 100)}%) ` +
+                  `зафиксирован ${match.visitCount}-й раз за ${this.config.appearanceTtlMin} мин (без биометрии)${achromNote}`;
+                this.events.push({
+                  timecode: formatTimecode(timestampSec),
+                  timestampSec,
+                  anomalyType: "Повторный схожий силуэт у КОИБ",
+                  objectId: `СИЛУЭТ-S${match.clusterId}`,
+                  durationSec: 0,
+                  details,
+                  cameraName: this.config.cameraName,
+                });
+                this._boothHadAnomaly = true;
+                const tLbl = formatLogTime(timestampSec, this.config.useWallClockForLog);
+                this._appendLog(
+                  timestampSec,
+                  `АНОМАЛИЯ — ${tLbl} ${this.config.boothLabel}: Повторный схожий силуэт (${match.visitCount}-й подход, сходство ${Math.round(match.similarity * 100)}%)`,
+                  true
+                );
+              }
+            } else if (visit.framesSeen === 5 && visit.clusterId !== null) {
+              this.appearanceMemory.refineCluster(visit.clusterId, sig);
+            }
           }
         }
       }
@@ -1222,7 +1541,16 @@ export class KoibMonitor {
           visit.activeEvent.durationSec = Number(visit.currentDwellSec.toFixed(1));
         }
       }
+
+      this.lastDetMeta.set(det.trackId, {
+        distanceM: distM,
+        dropCount: visit.dropCount,
+        repeatCount: visit.repeatCount,
+        repeatAlert: visit.repeatAlert,
+      });
     }
+
+    this.lastNearestDistanceM = nearestDist;
 
     for (const [tid, v] of this._visits.entries()) {
       if (timestampSec - v.lastSeenTs > this.config.flickerGraceSec) {
@@ -1300,11 +1628,28 @@ export class KoibMonitor {
     }
 
     const occupiedNow = activeDwells.size > 0 || baselineOccupiedNow;
+    this._updateDropCounter(
+      timestampSec,
+      frameW,
+      frameH,
+      anonRgba,
+      roi,
+      inRangeDetections,
+      baselineOccupiedNow
+    );
+    for (const d of inRangeDetections) {
+      const m = this.lastDetMeta.get(d.trackId);
+      const v = this._visits.get(d.trackId);
+      if (m && v) m.dropCount = v.dropCount;
+    }
+
     if (occupiedNow) {
       this._boothLastSeenTs = timestampSec;
       if (!this._boothOccupied) {
         this._boothOccupied = true;
         this._boothEnterTs = timestampSec;
+        this._boothVisitDrops = 0;
+        this._boothMultiDropAlerted = false;
         this._boothHadAnomaly =
           Array.from(activeDwells.values()).some(
             (d) => d >= this.config.dwellThresholdSec
@@ -1322,9 +1667,13 @@ export class KoibMonitor {
         const enterTs = this._boothEnterTs ?? this._boothLastSeenTs;
         const dwell = Math.max(0, this._boothLastSeenTs - enterTs);
         const tLbl = formatLogTime(timestampSec, this.config.useWallClockForLog);
+        const dropNote =
+          this.config.enableDropCounter && this._boothVisitDrops > 0
+            ? `, опусканий в урну: ~${this._boothVisitDrops}`
+            : "";
         this._appendLog(
           timestampSec,
-          `${tLbl} ${this.config.boothLabel} человек вышел (в зоне ${dwell.toFixed(1)} с)`,
+          `${tLbl} ${this.config.boothLabel} человек вышел (в зоне ${dwell.toFixed(1)} с${dropNote})`,
           false
         );
         if (this._boothHadAnomaly) {
@@ -1334,6 +1683,8 @@ export class KoibMonitor {
         this._boothEnterTs = null;
         this._boothLastSeenTs = null;
         this._boothHadAnomaly = false;
+        this._boothVisitDrops = 0;
+        this._boothMultiDropAlerted = false;
       }
     }
 
@@ -1620,6 +1971,7 @@ export function generateCsvReport(summary, events, reconciliation) {
     "# Режим приватности: Privacy by Design (только ОЗУ, без сохранения кадров и ПДн)",
     `# Режим камер: ${summary.cameraMode || "1 камера"}`,
     `# Всего подходов к КОИБ: ${summary.approaches || 0}`,
+    `# Зафиксировано опусканий в урну: ${summary.totalDrops || 0}`,
     `# Зафиксировано аномалий: ${fullEvents.length}`,
     `# Бюллетеней по протоколу КОИБ: ${summary.protocolBallots || 0}`,
     `# Бюллетеней на 1 избирателя: ${summary.ballotsPerVoter || 1}`,
@@ -1661,6 +2013,7 @@ export function generateTxtReport(summary, events, reconciliation, activityLog =
     "",
     "[ИТОГОВАЯ СТАТИСТИКА]",
     `- Уникальных подходов к зоне КОИБ: ${summary.approaches || 0}`,
+    `- Зафиксировано опусканий в урну:  ${summary.totalDrops || 0}`,
     `- Бюллетеней по протоколу КОИБ:    ${summary.protocolBallots || 0}`,
     `- Бюллетеней на 1 избирателя:      ${summary.ballotsPerVoter || 1}`,
     `- Расчётная явка (избирателей):    ${reconciliation.expectedVoters.toFixed(1)}`,
@@ -1769,6 +2122,11 @@ export class LanNodeSync {
       use_wall_clock_for_log: monitorConfig.useWallClockForLog,
       show_diff_overlay: monitorConfig.showDiffOverlay,
       ignore_lighting_changes: monitorConfig.ignoreLightingChanges,
+      stabilize_camera_shake: monitorConfig.stabilizeCameraShake,
+      camera_vfov_deg: monitorConfig.cameraVfovDeg,
+      max_interaction_distance_m: monitorConfig.maxInteractionDistanceM,
+      enable_drop_counter: monitorConfig.enableDropCounter,
+      max_drops_per_visit: monitorConfig.maxDropsPerVisit,
       frame_jpeg_b64: frameJpegB64,
     };
   }
