@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import platform
 from pathlib import Path
@@ -26,6 +27,18 @@ def open_local_rfdetr(model_path: str) -> Any:
     metadata_path = path.with_name(path.name + ".rfdetr.json")
     if not metadata_path.is_file():
         raise ValueError("Рядом с .mlpackage нужен файл метаданных .mlpackage.rfdetr.json.")
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))["metadata"]
+        valid = (
+            metadata["format"] == "coreml"
+            and metadata["task"] == "detect"
+            and metadata["variant"] == "rfdetr-nano"
+            and metadata["class_id_to_name"]["1"] == "person"
+        )
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("Не удалось прочитать метаданные RF-DETR Nano.") from exc
+    if not valid:
+        raise ValueError("Поддерживается экспорт RF-DETR Nano для COCO (класс person).")
     try:
         from rfdetr import RFDETRInference
     except ImportError as exc:

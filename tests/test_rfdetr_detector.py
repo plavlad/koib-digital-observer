@@ -49,3 +49,11 @@ def test_bad_path_rejected_before_backend_import(tmp_path, monkeypatch):
     (package / "Manifest.json").touch()
     with pytest.raises(ValueError, match="метаданных"):
         detector.open_local_rfdetr(str(package))
+
+    package.with_name(package.name + ".rfdetr.json").write_text(
+        '{"metadata":{"format":"coreml","task":"detect",'
+        '"variant":"rfdetr-nano","class_id_to_name":{"1":"car"}}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="COCO"):
+        detector.open_local_rfdetr(str(package))
