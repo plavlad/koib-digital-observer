@@ -150,3 +150,29 @@ npm run prepare:ios              # затем сборка через Xcode / mo
 | **ONNX Runtime Web** | Офлайн-инференс нейросети внутри мобильного WebView | `MIT` |
 | **Capacitor (`@capacitor/*`)** | Сборка веб-движка в нативные пакеты Android APK и iOS IPA | `MIT` |
 | **PyInstaller** | Сборка автономных исполняемых файлов для Windows и macOS | `GPLv2-or-later` |
+
+## Дополнительный локальный детектор на Apple Silicon
+
+Настольная версия из исходников поддерживает **RF-DETR Nano через Core ML** как отдельную опцию для локальной камеры или видеофайла. По умолчанию остаётся YOLOv8n; режим Host AI для кадров с LAN-узлов и мобильная версия также продолжают использовать штатный детектор. Для выбора смотрите [замеры качества и нагрузки на M2](benchmarks/open-detectors-m2.md).
+
+Установите дополнительный пакет в отдельном Python-окружении и один раз подготовьте модель (для скачивания весов при экспорте нужен интернет):
+
+```bash
+python -m pip install -r requirements.txt 'rfdetr[coreml]==1.13.0'
+python - <<'PY'
+from rfdetr import RFDETRNano
+
+RFDETRNano(device="cpu").export(
+    format="coreml",
+    output_dir="models",
+    coreml_precision="float16",
+    coreml_neural_engine=True,
+)
+PY
+KOIB_RFDETR_MODEL_PATH="$PWD/models/rfdetr-nano_fp16-ane.mlpackage" \
+    python -m streamlit run app.py
+```
+
+Храните экспортированный каталог `.mlpackage` рядом с его файлом `.mlpackage.rfdetr.json`. Приложение не скачивает веса и не отправляет кадры: оно читает только готовый локальный экспорт. Запуск без настройки `KOIB_RFDETR_MODEL_PATH` возвращает YOLOv8n. Core ML не входит в стандартный настольный архив; для него используйте запуск из исходников на macOS. Запуск выше не запрашивает доступ к камере на старте и подходит для видеофайлов; для реальной камеры используйте тот же параметр окружения с `python run.py`.
+
+Для проверки стандартного архива macOS без камеры и автоматического открытия браузера запустите исполняемый файл внутри `.app` с флагами `--video-only --no-browser`; локальный адрес выводится в терминале.

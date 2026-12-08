@@ -27,3 +27,7 @@ mobile/www/vendor/
 mobile/www/models/
 mobile/android/
 mobile/ios/
+
+# Local-only Core ML exports (do not track model packages).
+*.mlpackage/
+*.mlpackage.rfdetr.json
