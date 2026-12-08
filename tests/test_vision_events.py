@@ -107,3 +107,98 @@ def test_missing_person_inference_disables_reconciliation_even_after_recovery():
     m.update(.2, 320, 240, [], 120, 25, person_detector_available=True)
     rec = calculate_reconciliation(0, 50, 1, m.observation_complete)
     assert rec.level == "neutral" and "Неполное наблюдение" in rec.status_label
+
+
+def test_slot_does_not_confirm_when_dark_cover_hides_sheet():
+    base = np.full((96, 96, 3), 80, np.uint8)
+    rect = (0, 0, 96, 96)
+    s = SlotPassage()
+    s.seed(base, rect)
+    for i, y in enumerate((24, 34, 50, 64, 76)):
+        frame = base.copy()
+        frame[y-6:y+6, 24:58] = 220
+        assert not s.update(i*.1, frame, rect)
+    hand = base.copy()
+    hand[59:95, 14:67] = 10
+    assert not s.update(.5, hand, rect)
+    assert 'не видна' in s.status
+    assert not s.update(.7, hand, rect) and "не видна" in s.status
+    assert not s.update(.9, base, rect) and s.status == "готов"
+
+
+def test_slot_slow_backward_motion_cannot_confirm_passage():
+    base = np.full((96, 96, 3), 80, np.uint8)
+    rect = (0, 0, 96, 96)
+    s = SlotPassage()
+    s.seed(base, rect)
+    ys = (24, 34, 50, 64, 76, 80, 76, 72, 68, 64, None, None, None)
+    for i, y in enumerate(ys):
+        frame = base.copy()
+        if y is not None:
+            frame[y-6:y+6, 24:58] = 220
+        assert not s.update(i*.1, frame, rect)
+
+
+def test_slot_calibration_median_ignores_one_interrupted_frame_and_resolution_changes():
+    base = np.full((96, 96, 3), 80, np.uint8)
+    rect = (0, 0, 96, 96)
+    s = SlotPassage()
+    covered = base.copy()
+    covered[10:90, 12:70] = 205
+    for i, f in enumerate((base, base, covered)):
+        s.collect_calibration(i*.1, f, rect)
+    s.finish_calibration()
+    assert np.all(s.background == 80)
+    assert not s.update(.3, np.pad(base, ((0, 0), (0, 20), (0, 0))), rect)
+    assert s.background is None
+
+
+def test_small_uniform_camera_translation_does_not_pause_people_observation():
+    rng = np.random.default_rng(42)
+    scene = rng.integers(30, 200, (60, 80, 3), dtype=np.uint8)
+    view = FrameView()
+    assert not view.check(scene, learn=True)
+    assert not view.check(np.roll(scene, shift=(1, 2), axis=(0, 1)))
+
+
+def test_short_unreliable_view_invalidates_comparison_without_raising_long_alert():
+    m = KoibMonitor()
+    m.update(.1, 320, 240, [], 120, 25)
+    m.update(.2, 320, 240, [], 5, 2)
+    m.update(.3, 320, 240, [], 120, 25)
+    assert not m.events and not m.observation_complete
+
+
+def test_long_gap_between_healthy_frames_withholds_comparison():
+    m = KoibMonitor()
+    m.update(.1, 320, 240, [], 120, 25)
+    m.update(1.0, 320, 240, [], 120, 25)
+    assert not m.observation_complete
+
+
+def test_remote_legacy_counts_excluded_and_incomplete_edge_withholds_comparison():
+    from core.lan_hub import LanHubServer
+    from core.vision_events import DIRECTIONAL_COUNT_VERSION
+
+    hub = LanHubServer(host="127.0.0.1")
+    assert hub.remote_observation_complete()
+    hub._handle_edge_telemetry({"node_id": "edge", "approaches": 9})
+    [node] = hub.get_nodes_snapshot()
+    assert node["approaches"] == 0 and node["legacy_approaches"] == 9
+    assert not hub.remote_observation_complete()
+    def current(count, epoch):
+        return {"node_id": "edge", "approaches": count, "measurement_version": DIRECTIONAL_COUNT_VERSION,
+                "observation_complete": True, "observation_session_id": epoch}
+
+    hub._handle_edge_telemetry(current(2, "first"))
+    assert not hub.remote_observation_complete()  # Previously received legacy data.
+    hub.queue_command_all("reset")
+    assert hub.total_remote_approaches() == 0
+    assert hub._handle_edge_telemetry(current(2, "first"))["commands"] == ["reset"]
+    assert hub.total_remote_approaches() == 0 and not hub.remote_observation_complete()
+    hub._handle_edge_telemetry(current(3, "new"))
+    assert hub.remote_observation_complete()
+    assert hub.total_remote_approaches() == 3
+    assert not hub.remote_observation_complete(timeout_sec=0)
+    hub._handle_edge_telemetry(current(1, "unsynced-reset"))
+    assert not hub.remote_observation_complete()

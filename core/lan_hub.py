@@ -23,7 +23,7 @@ from core.monitor import (
     format_log_time,
     format_timecode,
 )
-from core.vision_events import NodeBoxTracks
+from core.vision_events import DIRECTIONAL_COUNT_VERSION, NodeBoxTracks
 from core.privacy import compute_frame_health
 
 
@@ -56,6 +56,11 @@ class RemoteNodeState:
     processing_mode: str = "edge"  # "edge" | "host_ai"
     last_seen_monotonic: float = 0.0
     approaches: int = 0
+    legacy_approaches: int | None = None
+    observation_complete: bool = False
+    edge_session_id: str | None = None
+    edge_discontinuous: bool = False
+    waiting_edge_reset: bool = False
     is_occluded: bool = False
     roi_diff_pct: float = 0.0
     is_calibrated: bool = False
@@ -294,7 +299,26 @@ class LanHubServer:
 
         with self._lock:
             node = self._get_or_create_node(node_id, node_name, booth_label, "edge")
-            node.approaches = max(0, int(payload.get("approaches", 0)))
+            received = max(0, int(payload.get("approaches", 0)))
+            session_id = payload.get("observation_session_id")
+            compatible = (payload.get("measurement_version") == DIRECTIONAL_COUNT_VERSION
+                          and isinstance(session_id, str) and 0 < len(session_id) <= 64)
+            if node.waiting_edge_reset:
+                if not compatible or session_id == node.edge_session_id:
+                    commands = list(node.pending_commands)
+                    node.pending_commands.clear()
+                    return {"ok": True, "commands": commands}
+                node.edge_discontinuous = False
+                node.waiting_edge_reset = False
+            elif (not compatible or (node.edge_session_id is not None
+                  and (session_id != node.edge_session_id or received < node.approaches))):
+                node.edge_discontinuous = True
+            if compatible:
+                node.edge_session_id = session_id
+            node.approaches = received if compatible else 0
+            node.legacy_approaches = None if compatible else received
+            node.observation_complete = (compatible and not node.edge_discontinuous
+                                         and payload.get("observation_complete") is True)
             node.is_occluded = bool(payload.get("is_occluded", False))
             node.roi_diff_pct = float(payload.get("roi_diff_pct", 0.0))
             node.is_calibrated = bool(payload.get("is_calibrated", False))
@@ -449,6 +473,8 @@ class LanHubServer:
             )
             node.preview_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
             node.approaches = monitor.total_approaches
+            node.legacy_approaches = None
+            node.observation_complete = monitor.observation_complete
             node.is_occluded = monitor.is_currently_occluded
             node.is_calibrated = monitor.calibrator.is_calibrated
             node.roi_diff_pct = baseline_res.roi_diff_pct
@@ -484,10 +510,21 @@ class LanHubServer:
                         cfg = node.monitor.config
                         node.monitor = KoibMonitor(config=cfg)
                         node.approaches = 0
+                        node.observation_complete = False
                         node.events.clear()
                         node.activity_log.clear()
                         node.preview_rgb = None
                 else:
+                    if command == "reset":
+                        node.approaches = 0
+                        node.legacy_approaches = None
+                        node.observation_complete = False
+                        node.waiting_edge_reset = True
+                        node.events.clear()
+                        node.activity_log.clear()
+                        node._seen_event_keys.clear()
+                        node._seen_log_keys.clear()
+                        node.preview_rgb = None
                     if command not in node.pending_commands:
                         node.pending_commands.append(command)
 
@@ -559,6 +596,8 @@ class LanHubServer:
                         "processing_mode": node.processing_mode,
                         "online": online,
                         "approaches": node.approaches,
+                        "legacy_approaches": node.legacy_approaches,
+                        "observation_complete": node.observation_complete,
                         "is_occluded": node.is_occluded,
                         "is_calibrated": node.is_calibrated,
                         "roi_diff_pct": node.roi_diff_pct,
@@ -572,6 +611,13 @@ class LanHubServer:
         """Sum approaches across all registered remote nodes."""
         with self._lock:
             return sum(node.approaches for node in self._nodes.values())
+
+    def remote_observation_complete(self, timeout_sec: float = 15.0) -> bool:
+        """Only compare protocol totals while every known node is current and compatible."""
+        now = time.monotonic()
+        with self._lock:
+            return all(node.observation_complete and now - node.last_seen_monotonic <= timeout_sec
+                       for node in self._nodes.values())
 
     def merged_remote_events(self) -> list[AnomalyEvent]:
         """Collect all remote and cluster-level anomaly events sorted by timestamp."""
@@ -602,6 +648,7 @@ class LanHubServer:
             "host_name": self.host_name,
             "nodes": safe_nodes,
             "total_remote_approaches": sum(n["approaches"] for n in safe_nodes),
+            "observation_complete": all(n["online"] and n["observation_complete"] for n in safe_nodes),
             "events": [
                 {
                     "timecode": ev.timecode,

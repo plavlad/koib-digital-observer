@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from typing import Any
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
 import cv2
 import numpy as np
 
 from core.monitor import KoibMonitor, MonitorConfig
+from core.vision_events import DIRECTIONAL_COUNT_VERSION
 
 
 @dataclass
@@ -27,6 +29,7 @@ class LanNodeClient:
     timeout_sec: float = 2.0
     _sent_events_count: int = 0
     _sent_logs_count: int = 0
+    _observation_session_id: str = field(default_factory=lambda: uuid4().hex, init=False)
 
     def _base_url(self) -> str:
         return self.host_url.strip().rstrip("/")
@@ -35,6 +38,7 @@ class LanNodeClient:
         """Reset incremental event/log sync cursors after a session reset."""
         self._sent_events_count = 0
         self._sent_logs_count = 0
+        self._observation_session_id = uuid4().hex
 
     def _request_json(
         self, method: str, path: str, payload: dict[str, Any] | None = None
@@ -97,6 +101,9 @@ class LanNodeClient:
             "node_name": self.node_name,
             "booth_label": monitor.config.booth_label or self.booth_label,
             "approaches": monitor.total_approaches,
+            "measurement_version": DIRECTIONAL_COUNT_VERSION,
+            "observation_session_id": self._observation_session_id,
+            "observation_complete": monitor.observation_complete,
             "is_occluded": monitor.is_currently_occluded,
             "is_calibrated": monitor.calibrator.is_calibrated,
             "roi_diff_pct": (

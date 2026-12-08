@@ -15,7 +15,7 @@ from core.appearance import (
     extract_silhouette_signature,
 )
 from core.baseline import BaselineCalibrator, BaselineConfig, BaselineDiffResult
-from core.vision_events import Crossings, FrameView, SlotPassage
+from core.vision_events import MAX_TRACK_FRAME_GAP_SEC, Crossings, FrameView, SlotPassage
 
 
 @dataclass
@@ -236,6 +236,7 @@ class KoibMonitor:
     person_detector_available: bool = True
     has_usable_frames: bool = False
     had_observation_gap: bool = False
+    _last_observation_ts: float | None = None
     last_nearest_distance_m: float | None = None
     _visits: dict[int, _ActiveVisit] = field(default_factory=dict)
     _baseline_episode: _BaselineEpisode | None = None
@@ -314,6 +315,9 @@ class KoibMonitor:
         """Initiate empty-scene ('zero') calibration and reset active baseline episode."""
         self.sync_calibrator_config()
         self.calibrator.start_calibration()
+        if self.has_usable_frames:
+            self.had_observation_gap = True
+        self._last_observation_ts = None
         self._crossings.reset()
         self._frame_view = FrameView()
         self._slot.reset()
@@ -503,7 +507,9 @@ class KoibMonitor:
         if baseline_result is not None and baseline_result.is_calibrating:
             self._crossings.reset()
             if self.config.enable_drop_counter and not self.config.silhouette_mode:
-                self._slot.seed(anon_frame_bgr, slot_rect, not self.config.slot_inward_down)
+                self._slot.collect_calibration(
+                    timestamp_sec, anon_frame_bgr, slot_rect, not self.config.slot_inward_down,
+                )
             self._visits.clear()
             self.current_baseline_dwell_sec = 0.0
             self.last_nearest_distance_m = None
@@ -522,6 +528,11 @@ class KoibMonitor:
                 is_anomaly=False,
             )
 
+        if (self._last_observation_ts is not None and not
+                0 < timestamp_sec - self._last_observation_ts <= MAX_TRACK_FRAME_GAP_SEC):
+            self.had_observation_gap = True
+        self._last_observation_ts = timestamp_sec
+
         low_signal = (mean_brightness < self.config.brightness_threshold
                       or std_dev < self.config.std_threshold)
         view_changed = self._frame_view.check(
@@ -530,7 +541,7 @@ class KoibMonitor:
                        and not baseline_result.is_occupied and not detections),
         )
         occluded_now = low_signal or view_changed
-        if not person_detector_available:
+        if occluded_now or not person_detector_available:
             self.had_observation_gap = True
         if not occluded_now and person_detector_available:
             self.has_usable_frames = True
