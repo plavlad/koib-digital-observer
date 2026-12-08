@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
@@ -345,6 +345,7 @@ class LanHubServer:
                 if not isinstance(raw_ev, dict):
                     continue
                 ev = AnomalyEvent(
+                    evidence_origin="edge_node",
                     timecode=str(raw_ev.get("timecode", "00:00:00")),
                     timestamp_sec=float(raw_ev.get("timestamp_sec", 0.0)),
                     anomaly_type=str(raw_ev.get("anomaly_type", "Аномалия")),
@@ -612,6 +613,7 @@ class LanHubServer:
                 details = f"Ненадёжное изображение на узлах: {', '.join(occluded_names)}"
                 if self._sync_occlusion_event is None:
                     ev = AnomalyEvent(
+                        evidence_origin="cluster_comparison",
                         timecode=format_timecode(self._sync_occlusion_start_ts),
                         timestamp_sec=self._sync_occlusion_start_ts,
                         anomaly_type="Ненадёжное изображение нескольких узлов сети",
@@ -684,7 +686,9 @@ class LanHubServer:
         with self._lock:
             all_ev = list(self._cluster_events)
             for node in self._nodes.values():
-                all_ev.extend(node.events)
+                # Preserve Edge provenance even if a node subsequently changes modes.
+                all_ev.extend(replace(ev, evidence_origin="host_inference")
+                              if ev.evidence_origin == "local_camera" else ev for ev in node.events)
         return sorted(all_ev, key=lambda e: e.timestamp_sec)
 
     def merged_remote_activity_log(self) -> list[ActivityLogEntry]:

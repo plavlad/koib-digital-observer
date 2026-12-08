@@ -383,7 +383,7 @@ def render_analytics_panel(
                 )
                 m4.metric("Проходы листа · КОИБ-1 (оценка)", monitor1.slot_readout, border=True)
                 m5.metric(
-                    "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
+                    "Ориентир по введённым данным", f"{reconciliation.expected_voters:.1f}", border=True
                 )
                 st.caption(f"Подтверждённые уходы: КОИБ-1 — {monitor1.confirmed_departures}, КОИБ-2 — {monitor2.confirmed_departures}.")
                 st.caption(
@@ -406,9 +406,9 @@ def render_analytics_panel(
                     else "—"
                 )
                 m3.metric("Дистанция", dist_txt, border=True)
-                m4.metric("Аномалии", len(full_events), border=True)
+                m4.metric("Метки проверки", len(full_events), border=True)
                 m5.metric(
-                    "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
+                    "Ориентир по введённым данным", f"{reconciliation.expected_voters:.1f}", border=True
                 )
                 st.caption(f"Подтверждённые уходы: {monitor1.confirmed_departures}")
                 st.caption(
@@ -455,22 +455,22 @@ def render_analytics_panel(
 
             rec_body = (
                 f"{reconciliation.status_label} — зафиксировано подходов: "
-                f"{reconciliation.observed_approaches}, ожидалось по протоколу: "
-                f"{reconciliation.expected_voters:.1f}"
+                f"{reconciliation.observed_approaches}, ориентир по введённым данным: "
+                f"{reconciliation.expected_voters:.1f}. Подход не равен голосу; это не официальный подсчёт."
             )
             if reconciliation.level == "critical":
-                st.error(rec_body, title="Сверка явки", icon=":material/error:")
+                st.error(rec_body, title="Сопоставление для ручной проверки", icon=":material/error:")
             elif reconciliation.level == "warning":
-                st.warning(rec_body, title="Сверка явки", icon=":material/warning:")
+                st.warning(rec_body, title="Сопоставление для ручной проверки", icon=":material/warning:")
             elif reconciliation.level == "ok":
-                st.success(rec_body, title="Сверка явки", icon=":material/check_circle:")
+                st.success(rec_body, title="Сопоставление для ручной проверки", icon=":material/check_circle:")
             else:
-                st.info(rec_body, title="Сверка явки", icon=":material/info:")
+                st.info(rec_body, title="Сопоставление для ручной проверки", icon=":material/info:")
 
         with table_placeholder.container():
             df = events_to_dataframe(full_events)
             if df.empty:
-                st.caption("Аномалии за текущую сессию пока не зафиксированы.")
+                st.caption("Метки для проверки за эту сессию пока не сформированы.")
             else:
                 st.dataframe(
                     df,
@@ -496,7 +496,7 @@ def render_analytics_panel(
                 )
             else:
                 st.caption(f"Сеть сейчас: {sum(n['online'] for n in remote_nodes)} из {len(remote_nodes)} узлов онлайн. "
-                           "Акт остановленного локального сеанса не меняется при обновлении сети.")
+                           "Отчёт остановленного локального сеанса не меняется при обновлении сети.")
                 cols = st.columns(min(2, len(remote_nodes)))
                 for idx, node in enumerate(remote_nodes):
                     with cols[idx % len(cols)]:
@@ -533,8 +533,9 @@ def _render_app(opened: ExitStack) -> None:
     # --- Header & live status badges ---
     st.title("Цифровой наблюдатель КОИБ", anchor=False)
     st.caption(
-        "Независимый ИИ-мониторинг зоны электронной урны с соблюдением Privacy by Design: "
-        "калибровка пустой сцены, связка до двух камер и обработка строго в оперативной памяти."
+        "Учебный инструмент: отмечает подходы и изменения в зоне камеры для ручной проверки. "
+        "Он не ведёт официальный подсчёт голосов, не устанавливает личность или нарушение. "
+        "Пикселизация снижает детализацию, но не гарантирует анонимность."
     )
 
     status_badges = st.empty()
@@ -963,8 +964,9 @@ def _render_app(opened: ExitStack) -> None:
                 help="В этом режиме Хост использует порог 0.35." if host_ai_node else None,
             )
             enable_appearance_check = st.toggle(
-                "Повторный силуэт одежды/роста (ОЗУ, без лиц)",
-                value=True,
+                "Эксперимент: сравнивать одежду и пропорции силуэтов",
+                value=False,
+                help="По умолчанию выключено. Включение временно сохраняет признаки в ОЗУ. Сходство не означает, что вернулся тот же человек.",
             )
             if enable_appearance_check and silhouette_mode:
                 st.caption(
@@ -1027,7 +1029,7 @@ def _render_app(opened: ExitStack) -> None:
                 slot_direction = st.selectbox("Проход листа в кадре", ("Вниз", "Вверх"))
 
         with st.expander(
-            "Сверка явки (протокол КОИБ)", expanded=True, icon=":material/fact_check:"
+            "Сопоставление с введёнными данными", expanded=True, icon=":material/fact_check:"
         ):
             protocol_ballots = int(
                 st.number_input(
@@ -1169,6 +1171,9 @@ def _render_app(opened: ExitStack) -> None:
             # counters, track IDs, appearance memory, slot or perimeter calibration.
             monitor1 = st.session_state["monitor1"] = KoibMonitor(config=cfg1)
             monitor2 = st.session_state["monitor2"] = KoibMonitor(config=cfg2)
+            # Keep printable event markers, not feature descriptors, after capture ends.
+            opened.callback(monitor1.appearance_memory.reset)
+            opened.callback(monitor2.appearance_memory.reset)
             coordinator = st.session_state["coordinator"] = DualKoibCoordinator(config=DualKoibConfig(link_mode=link_mode))
             force_calibration = st.session_state.pop("calibrate_on_next_start", False)
             if auto_calibrate or force_calibration:
@@ -1259,8 +1264,8 @@ def _render_app(opened: ExitStack) -> None:
         metrics_placeholder = st.empty()
 
     tab_anomalies, tab_log, tab_nodes, tab_export = st.tabs([
-        ":material/warning: Журнал аномалий", ":material/list_alt: Общий лог активности",
-        ":material/devices: Подключённые устройства", ":material/download: Экспорт акта",
+        ":material/warning: Метки для ручной проверки", ":material/list_alt: Общий лог активности",
+        ":material/devices: Подключённые устройства", ":material/download: Экспорт отчёта",
     ])
     table_placeholder, log_placeholder = tab_anomalies.empty(), tab_log.empty()
     with tab_nodes:
@@ -1353,7 +1358,7 @@ def _render_app(opened: ExitStack) -> None:
         lan_hub=lan_hub, network=network, local_metrics=local_metrics,
     )
     if has_session and host_only:
-        status_placeholder.info("Это узел передачи: детектор, счётчики и акт находятся на Хосте. Здесь отображается только пикселизированный кадр.")
+        status_placeholder.info("Это узел передачи: детектор, счётчики и отчёт находятся на Хосте. Здесь отображается только пикселизированный кадр.")
     transmission_status = st.empty()
     def show_last_sync():
         synced = st.session_state.get("node_last_sync_msg")
@@ -1365,7 +1370,7 @@ def _render_app(opened: ExitStack) -> None:
 
     def render_export_buttons() -> None:
         if not local_metrics:
-            export_placeholder.caption("Акт появится после локального наблюдения." if not has_session else "Акт формируется на Хосте.")
+            export_placeholder.caption("Отчёт появится после локального наблюдения." if not has_session else "Отчёт формируется на Хосте.")
             return
         if st.session_state["running"]:
             export_placeholder.caption("Экспорт станет доступен после остановки наблюдения или окончания записи.")
@@ -1391,14 +1396,14 @@ def _render_app(opened: ExitStack) -> None:
             )
             with st.container(horizontal=True):
                 st.download_button(
-                    label="Акт видеоаналитики (.csv)",
+                    label="Технический отчёт (.csv)",
                     data=csv_bytes,
                     file_name="koib_analytics_act.csv",
                     mime="text/csv", on_click="ignore",
                     icon=":material/table_view:",
                 )
                 st.download_button(
-                    label="Акт видеоаналитики (.txt)",
+                    label="Технический отчёт (.txt)",
                     data=txt_bytes,
                     file_name="koib_analytics_act.txt",
                     mime="text/plain", on_click="ignore",

@@ -133,15 +133,15 @@ def test_calculate_reconciliation_anomaly_3() -> None:
 
     ok = calculate_reconciliation(observed_approaches=100, protocol_ballots=102, ballots_per_voter=1)
     assert ok.level == "ok"
-    assert "Норма" in ok.status_label
+    assert "порог проверки не превышен" in ok.status_label
 
     warn = calculate_reconciliation(observed_approaches=90, protocol_ballots=100, ballots_per_voter=1)
     assert warn.level == "warning"
-    assert "Предупреждение" in warn.status_label
+    assert "проверить исходные данные" in warn.status_label
 
     crit = calculate_reconciliation(observed_approaches=70, protocol_ballots=200, ballots_per_voter=2)
     assert crit.level == "critical"
-    assert "Критическое расхождение" in crit.status_label
+    assert "ручная проверка" in crit.status_label
 
 
 def test_reports_generation() -> None:
@@ -162,11 +162,11 @@ def test_reports_generation() -> None:
     csv_text = generate_csv_report(summary, monitor.events, rec).decode("utf-8-sig")
     assert "Цифровой наблюдатель КОИБ" in csv_text
     assert "Длительное присутствие в зоне" in csv_text
-    assert "Расхождение сверки явки" in csv_text
+    assert "расхождение введённых данных и числа подходов" in csv_text
 
     txt_text = generate_txt_report(summary, monitor.events, rec).decode("utf-8")
-    assert "АВТОМАТИЗИРОВАННЫЙ АКТ ВИДЕОАНАЛИТИКИ КОИБ" in txt_text
-    assert "Privacy by Design" in txt_text
+    assert "ТЕХНИЧЕСКИЙ ОТЧЁТ ВИДЕОАНАЛИТИКИ КОИБ" in txt_text
+    assert "Пикселизация не гарантирует анонимность" in txt_text
 
 
 def test_in_memory_video_source_zero_disk(tmp_path: Path) -> None:

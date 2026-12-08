@@ -12,7 +12,7 @@ import numpy as np
 class AppearanceConfig:
     """Configuration for ephemeral clothing/geometry repeat-visit detection."""
 
-    enabled: bool = True
+    enabled: bool = False
     ttl_sec: float = 600.0
     repeat_threshold: int = 2
     similarity_threshold: float = 0.68

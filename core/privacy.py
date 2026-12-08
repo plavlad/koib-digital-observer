@@ -27,7 +27,7 @@ def anonymize_frame(
 ) -> np.ndarray:
     """Anonymize a BGR frame strictly in RAM via hard downscaling and nearest-neighbor upscaling.
 
-    Prevents biometric/facial recognition while preserving human silhouettes for YOLO tracking.
+    Reduces detail while preserving silhouettes for tracking; it does not guarantee anonymity.
     """
     if frame_bgr is None or frame_bgr.size == 0:
         raise ValueError("Input frame is empty")

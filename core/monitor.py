@@ -43,7 +43,7 @@ class MonitorConfig:
     ignore_lighting_changes: bool = True
     stabilize_camera_shake: bool = True
     use_wall_clock_for_log: bool = False
-    enable_appearance_check: bool = True
+    enable_appearance_check: bool = False
     appearance_ttl_min: int = 10
     appearance_repeat_threshold: int = 2
     appearance_similarity_threshold: float = 0.68
@@ -79,6 +79,7 @@ class AnomalyEvent:
     duration_sec: float
     details: str
     camera_name: str = "КОИБ-1"
+    evidence_origin: str = "local_camera"  # Assigned at capture/aggregation, never inferred from display names.
 
 
 @dataclass
@@ -188,13 +189,13 @@ def calculate_reconciliation(
     discrepancy_pct = abs(expected_voters - safe_observed) / expected_voters * 100.0
     if discrepancy_pct > 15.0:
         level = "critical"
-        status_label = f"Критическое расхождение ({discrepancy_pct:.1f}%)"
+        status_label = f"Разница {discrepancy_pct:.1f}%: приоритетная ручная проверка"
     elif discrepancy_pct > 5.0:
         level = "warning"
-        status_label = f"Предупреждение ({discrepancy_pct:.1f}%)"
+        status_label = f"Разница {discrepancy_pct:.1f}%: проверить исходные данные"
     else:
         level = "ok"
-        status_label = f"Норма ({discrepancy_pct:.1f}%)"
+        status_label = f"Разница {discrepancy_pct:.1f}%: порог проверки не превышен"
 
     return ReconciliationResult(
         expected_voters=expected_voters,
@@ -289,6 +290,8 @@ class KoibMonitor:
             ignore_lighting_changes=self.config.ignore_lighting_changes,
             stabilize_camera_shake=self.config.stabilize_camera_shake,
         )
+        if not self.config.enable_appearance_check and self.appearance_memory.active_cluster_count:
+            self.appearance_memory.reset()
         self.appearance_memory.config = AppearanceConfig(
             enabled=self.config.enable_appearance_check,
             ttl_sec=float(max(1, int(self.config.appearance_ttl_min))) * 60.0,
@@ -616,7 +619,7 @@ class KoibMonitor:
                             details = (
                                 f"Схожий силуэт одежды/роста (сходство {match.similarity * 100:.0f}%) "
                                 f"зафиксирован {match.visit_count}-й раз за "
-                                f"{self.config.appearance_ttl_min} мин (без биометрии){achrom_note}"
+                                f"{self.config.appearance_ttl_min} мин. Совпадение признаков не устанавливает личность{achrom_note}"
                             )
                             event = AnomalyEvent(
                                 timecode=format_timecode(timestamp_sec),

@@ -96,6 +96,7 @@ class DualKoibCoordinator:
             dur = max(0.0, timestamp_sec - self._both_occluded_start_ts)
             if self._both_occluded_event is None:
                 ev = AnomalyEvent(
+                    evidence_origin="camera_comparison",
                     timecode=format_timecode(self._both_occluded_start_ts),
                     timestamp_sec=self._both_occluded_start_ts,
                     anomaly_type="Одновременно ненадёжный обзор обеих камер КОИБ",
@@ -128,6 +129,7 @@ class DualKoibCoordinator:
                     )
                     if self._mismatch_event is None:
                         ev = AnomalyEvent(
+                            evidence_origin="camera_comparison",
                             timecode=format_timecode(self._mismatch_start_ts),
                             timestamp_sec=self._mismatch_start_ts,
                             anomaly_type="Рассинхронизация камер одного КОИБ",
@@ -159,6 +161,7 @@ class DualKoibCoordinator:
                 )
                 if self._count_diff_event is None:
                     ev = AnomalyEvent(
+                        evidence_origin="camera_comparison",
                         timecode=format_timecode(timestamp_sec),
                         timestamp_sec=timestamp_sec,
                         anomaly_type="Расхождение счётчиков ракурсов КОИБ",
@@ -212,6 +215,7 @@ class DualKoibCoordinator:
                 )
                 if self._imbalance_event is None:
                     ev = AnomalyEvent(
+                        evidence_origin="camera_comparison",
                         timecode=format_timecode(timestamp_sec),
                         timestamp_sec=timestamp_sec,
                         anomaly_type="Дисбаланс нагрузки между КОИБ-1 и КОИБ-2",
