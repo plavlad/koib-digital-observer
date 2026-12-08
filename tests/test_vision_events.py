@@ -195,8 +195,9 @@ def test_remote_legacy_counts_excluded_and_incomplete_edge_withholds_comparison(
     hub.queue_command_all("reset")
     assert hub.total_remote_approaches() == 0
     assert hub._handle_edge_telemetry(current(2, "first"))["commands"] == ["reset"]
+    assert hub._handle_edge_telemetry(current(2, "first"))["commands"] == ["reset"]
     assert hub.total_remote_approaches() == 0 and not hub.remote_observation_complete()
-    hub._handle_edge_telemetry(current(3, "new"))
+    assert hub._handle_edge_telemetry(current(3, "new"))["commands"] == []
     assert hub.remote_observation_complete()
     assert hub.total_remote_approaches() == 3
     assert not hub.remote_observation_complete(timeout_sec=0)

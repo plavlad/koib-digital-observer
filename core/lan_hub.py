@@ -305,11 +305,11 @@ class LanHubServer:
                           and isinstance(session_id, str) and 0 < len(session_id) <= 64)
             if node.waiting_edge_reset:
                 if not compatible or session_id == node.edge_session_id:
-                    commands = list(node.pending_commands)
-                    node.pending_commands.clear()
-                    return {"ok": True, "commands": commands}
+                    # Reissue reset after a lost response until a new epoch arrives.
+                    return {"ok": True, "commands": list(node.pending_commands)}
                 node.edge_discontinuous = False
                 node.waiting_edge_reset = False
+                node.pending_commands = [cmd for cmd in node.pending_commands if cmd != "reset"]
             elif (not compatible or (node.edge_session_id is not None
                   and (session_id != node.edge_session_id or received < node.approaches))):
                 node.edge_discontinuous = True
