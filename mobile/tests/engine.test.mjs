@@ -132,8 +132,8 @@ test("KoibMonitor logs enter/exit/anomaly and repeat silhouette excluding head",
   monitor.update(17.5, 640, 480, [], 140, 35);
 
   const logTxt = formatActivityLogText(monitor.activityLog);
-  assert.ok(logTxt.includes("кабинка 3 человек зашёл"));
-  assert.ok(logTxt.includes("кабинка 3 человек вышел"));
+  assert.ok(logTxt.includes("кабинка 3 человек обнаружен в зоне"));
+  assert.ok(logTxt.includes("кабинка 3 человек больше не виден"));
   assert.ok(logTxt.includes("АНОМАЛИЯ"));
   assert.ok(monitor.events.some((e) => e.anomalyType === "Повторный схожий силуэт у КОИБ"));
 
@@ -143,7 +143,7 @@ test("KoibMonitor logs enter/exit/anomaly and repeat silhouette excluding head",
   const coord = new DualKoibCoordinator();
   const m2 = new KoibMonitor({ cameraName: "КОИБ-2" });
   const sum = coord.evaluate(18, monitor, m2, new Map(), new Map());
-  assert.equal(sum.combinedApproaches, 3);
+  assert.equal(sum.combinedApproaches, 0); // Static people did not cross a line.
 
   const csv = generateCsvReport({ approaches: 3, protocolBallots: 3, ballotsPerVoter: 1 }, monitor.events, rec);
   const txt = generateTxtReport({ approaches: 3, protocolBallots: 3, ballotsPerVoter: 1 }, monitor.events, rec, monitor.activityLog);
@@ -173,7 +173,7 @@ test("LanNodeSync incrementally packages events/logs without duplicates", () => 
 
   const first = sync.buildTelemetryPayload(mon, "abc123");
   assert.equal(first.logCount, 1);
-  assert.equal(first.payload.approaches, 1);
+  assert.equal(first.payload.approaches, 0);
   assert.equal(first.payload.preview_jpeg_b64, "abc123");
   sync.commitTelemetrySent(first.eventCount, first.logCount);
 
@@ -188,7 +188,7 @@ test("LanNodeSync incrementally packages events/logs without duplicates", () => 
   assert.equal(framePayload.stabilize_camera_shake, true);
 });
 
-test("Full-frame default, camera shake tolerance, distance estimate and multi-drop counter", () => {
+test("Full-frame default, camera shake tolerance, distance estimate and paperless motion rejection", () => {
   const mon = new KoibMonitor({
     maxDropsPerVisit: 1,
     dropMotionThreshold: 12,
@@ -257,8 +257,8 @@ test("Full-frame default, camera shake tolerance, distance estimate and multi-dr
   mon.update(2.3, 640, 480, det1, 140, 35, null, frameA);
   mon.update(3.2, 640, 480, det1, 140, 35, null, pulse);
 
-  assert.ok(mon.totalDrops >= 2);
-  assert.ok(mon.events.some((e) => e.anomalyType.includes("Множественное опускание")));
+  assert.equal(mon.totalDrops,0); // Hand motion is not a sheet event.
+  assert.ok(!mon.events.some((e) => e.anomalyType.includes("Множественное опускание")));
 
   // Same clothing returns -> repeat on 2nd visit
   mon.update(6.0, 640, 480, [], 140, 10, null, frameA);
@@ -267,3 +267,58 @@ test("Full-frame default, camera shake tolerance, distance estimate and multi-dr
   assert.ok(mon.events.some((e) => e.anomalyType.includes("Повторный схожий силуэт")));
 });
 
+
+test("Only a continued lower-midpoint crossing counts; late people and background do not",()=>{
+  const mon=new KoibMonitor({enableAppearanceCheck:false,maxInteractionDistanceM:15});
+  let t=0;
+  const frame=(foot,id=1,x=150,bg=null,health=[140,32])=>mon.update(t+=.12,320,240,
+    foot==null?[]:[{trackId:id,x1:x-24,x2:x+24,y1:foot-75,y2:foot,conf:.9}],...health,bg);
+  const bg={isCalibrated:true,isOccupied:true,roiDiffPct:22};
+  for(let i=0;i<8;i++)frame(null,1,150,bg);
+  for(const y of [92,92,120,164,164])frame(y,1,150,bg);
+  assert.deepEqual([mon.totalApproaches,mon.crossings.departures],[1,0]);
+  for(const y of [164,122,92,92])frame(y);
+  assert.deepEqual([mon.totalApproaches,mon.crossings.departures],[1,1]);
+  for(const x of [70,90,120,150,190])frame(92,1,x);
+  frame(122);frame(null);frame(165);frame(165); // Missing in the corridor.
+  frame(122,7);frame(92,7);frame(92,7);       // Different identity with no entry side.
+  frame(120,7);frame(165,7,150,bg,[12,3]);frame(165,7);frame(165,7);
+  assert.deepEqual([mon.totalApproaches,mon.crossings.departures],[1,1]);
+  assert.ok(mon.foregroundEpisodes>=1);
+  assert.ok(!mon.events.some(e=>e.anomalyType.includes("вброс")));
+  mon.config.nearAtTop=true;
+  for(const y of [165,165,120,92,92])frame(y,7);
+  assert.deepEqual([mon.totalApproaches,mon.crossings.departures],[2,1]);
+});
+
+test("Fixed slot: only an uninterrupted inward sequence ending clear is an optical event",()=>{
+  const W=200,H=140;
+  function run(ys,cfg={},reverse=false) {
+    const mon=new KoibMonitor({enableDropCounter:true,slotXPct:10,slotYPct:10,slotWPct:80,slotHPct:80,
+      pixelWidth:160,slotReverse:reverse,...cfg});
+    let t=0;
+    function frame(y){
+      const a=new Uint8ClampedArray(W*H*4);
+      for(let j=0;j<H;j++)for(let i=0;i<W;i++){
+        const p=4*(j*W+i);
+        const mid=Math.round(14+(reverse?1-y:y)*112);
+        const sheet=typeof y==="number"&&i>66&&i<132&&Math.abs(j-mid)<6;
+        a[p]=a[p+1]=a[p+2]=y==="flash"?250:sheet?225:70;a[p+3]=255;
+      }
+      mon.update(t+=.12,W,H,[],140,32,null,a);
+    }
+    for(let i=0;i<10;i++)frame(null);
+    for(const y of ys)frame(y);
+    return mon;
+  }
+  const seq=[.25,.47,.68,.77,null,null,null,null,null,null];
+  assert.equal(run(seq).totalDrops,1);
+  assert.equal(run(seq,{},true).totalDrops,1);
+  assert.equal(run([...seq,...seq]).totalDrops,2);
+  assert.equal(run(["flash","flash",null,null]).totalDrops,0);
+  assert.equal(run([.72,.5,.26,null,null]).totalDrops,0);
+  assert.equal(run([.25,.5,.69,.48,.25,null,null]).totalDrops,0);
+  assert.equal(run([.25,.5,null,null]).totalDrops,0);
+  assert.equal(run(seq,{enableDropCounter:false}).totalDrops,0);
+  assert.equal(run(seq,{slotWPct:5}).totalDrops,0);
+});

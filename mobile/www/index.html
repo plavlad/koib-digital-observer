@@ -44,12 +44,12 @@
 
         <div class="kpi-grid">
           <div class="kpi-card">
-            <span class="kpi-label">Подходы</span>
+            <span class="kpi-label">Подходы / уходы</span>
             <strong id="kpiApproaches" class="kpi-value">0</strong>
           </div>
           <div class="kpi-card">
-            <span class="kpi-label">Опусканий в урну</span>
-            <strong id="kpiDrops" class="kpi-value">0</strong>
+            <span class="kpi-label">Вероятные подачи листа</span>
+            <strong id="kpiDrops" class="kpi-value">—</strong>
           </div>
           <div class="kpi-card">
             <span class="kpi-label">Дистанция</span>
@@ -69,6 +69,7 @@
           </div>
         </div>
 
+        <div id="observationBanner" class="alert alert-info" aria-live="polite"></div>
         <div id="linkBanner" class="alert alert-info hidden"></div>
         <div id="reconcileBanner" class="alert alert-info">
           Сверка явки: ожидание данных
@@ -282,22 +283,20 @@
             </label>
             <input id="maxInteractionDist" type="range" min="1.0" max="15.0" step="0.5" value="8.0" />
           </div>
-          <label class="toggle-row">
-            <span>Счётчик опусканий в урну</span>
-            <input id="enableDropCounter" type="checkbox" checked />
-          </label>
-          <div class="field">
-            <label for="dropMotionThresh">
-              Чувствительность импульса руки: <span id="dropMotionThreshVal">14</span>
-            </label>
-            <input id="dropMotionThresh" type="range" min="8" max="35" step="1" value="14" />
+          <label class="toggle-row"><span>Приёмник находится в верхней части зоны</span>
+            <input id="nearAtTop" type="checkbox" /></label>
+          <p>Поставьте камеру так, чтобы человек по пути к приёмнику пересекал обе горизонтальные линии. Отслеживается нижняя середина рамки человека; появление в кадре не считается подходом.</p>
+          <label class="toggle-row"><span>Вероятная подача листа (эксперимент)</span>
+            <input id="enableDropCounter" type="checkbox" /></label>
+          <p>Выделите только щель и короткий путь листа перед ней. Координаты ниже заданы в процентах зоны КОИБ. Оставьте щель пустой для начальной калибровки. Лист должен быть светлее фона. Стопка или похожий предмет неотличимы, результат не равен числу бюллетеней.</p>
+          <div class="grid-2">
+            <label>Слева (%)<input type="number" id="slotXPct" min="0" max="100" step="1" value="30" /></label>
+            <label>Сверху (%)<input type="number" id="slotYPct" min="0" max="100" step="1" value="40" /></label>
+            <label>Ширина (%)<input type="number" id="slotWPct" min="1" max="100" step="1" value="40" /></label>
+            <label>Высота (%)<input type="number" id="slotHPct" min="1" max="100" step="1" value="25" /></label>
           </div>
-          <div class="field">
-            <label for="maxDropsPerVisit">
-              Норма опусканий за подход: <span id="maxDropsPerVisitVal">2</span>
-            </label>
-            <input id="maxDropsPerVisit" type="range" min="1" max="5" step="1" value="2" />
-          </div>
+          <label class="toggle-row"><span>Подача листа снизу вверх (иначе сверху вниз)</span>
+            <input id="slotReverse" type="checkbox" /></label>
         </details>
 
         <details open class="card">

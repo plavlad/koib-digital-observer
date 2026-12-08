@@ -1,3 +1,4 @@
+import { slotRect } from "./camera_observations.js";
 import {
   DualKoibCoordinator,
   KoibMonitor,
@@ -38,6 +39,7 @@ let startMs = 0;
 let lastProcessMs = 0;
 let lastLanSendMs = 0;
 let lanInFlight = false;
+let inferenceFailed = false;
 
 function readSettings() {
   const camMode = $("camMode").value;
@@ -68,8 +70,8 @@ function readSettings() {
     cameraVfovDeg: Number($("cameraVfov").value),
     maxInteractionDistanceM: Number($("maxInteractionDist").value),
     enableDropCounter: $("enableDropCounter").checked,
-    dropMotionThreshold: Number($("dropMotionThresh").value),
-    maxDropsPerVisit: Number($("maxDropsPerVisit").value),
+    nearAtTop: $("nearAtTop").checked, slotReverse: $("slotReverse").checked,
+    ...Object.fromEntries(["X","Y","W","H"].map(k => [`slot${k}Pct`, $(`slot${k}Pct`).valueAsNumber])),
   };
 
   Object.assign(monitor1.config, common, {
@@ -137,8 +139,6 @@ function bindSliderLabels() {
     ["appearanceSim", "appearanceSimVal"],
     ["cameraVfov", "cameraVfovVal"],
     ["maxInteractionDist", "maxInteractionDistVal"],
-    ["dropMotionThresh", "dropMotionThreshVal"],
-    ["maxDropsPerVisit", "maxDropsPerVisitVal"],
   ];
   for (const [inputId, spanId] of pairs) {
     const el = $(inputId);
@@ -174,7 +174,7 @@ function bindSliderLabels() {
     readSettings();
     refreshAnalytics();
   });
-  ["protocolBallots", "ballotsPerVoter", "booth1Label", "booth2Label", "ignoreLighting", "stabilizeShake", "enableDropCounter", "silhouetteMode", "showDiffOverlay", "enableAppearance", "lanEnabled", "lanNodeName", "lanHostUrl", "lanPin", "lanProcMode"].forEach((id) => {
+  ["protocolBallots", "ballotsPerVoter", "booth1Label", "booth2Label", "ignoreLighting", "stabilizeShake", "enableDropCounter", "useYolo", "nearAtTop", "slotReverse", "slotXPct", "slotYPct", "slotWPct", "slotHPct", "silhouetteMode", "showDiffOverlay", "enableAppearance", "lanEnabled", "lanNodeName", "lanHostUrl", "lanPin", "lanProcMode"].forEach((id) => {
     $(id).addEventListener("change", () => {
       readSettings();
       refreshAnalytics();
@@ -216,6 +216,10 @@ function getSummaryAndState() {
     s.protocolBallots,
     s.ballotsPerVoter
   );
+  if (!s.useYolo || !yoloDetector.ready || inferenceFailed || (lanSync.config.enabled && lanSync.config.processingMode === "host_ai")) {
+    reconciliation.level = "neutral";
+    reconciliation.statusLabel = "Нет локальных данных детектора людей для сверки";
+  }
   const fullEvents = buildFullEvents(events, reconciliation, lastTc);
   const summary = {
     sourceName:
@@ -226,7 +230,7 @@ function getSummaryAndState() {
         : "Тыльная камера",
     cameraMode: s.isDual ? "2 зоны (связка КОИБ-1 + КОИБ-2)" : "1 зона (КОИБ-1)",
     approaches: observed,
-    totalDrops: monitor1.totalDrops + (s.isDual ? monitor2.totalDrops : 0),
+    totalDrops: s.isDual && coordinator.config.linkMode === "dual_angle" ? monitor1.totalDrops : monitor1.totalDrops + (s.isDual ? monitor2.totalDrops : 0),
     protocolBallots: s.protocolBallots,
     ballotsPerVoter: s.ballotsPerVoter,
     lastTimecode: lastTc,
@@ -236,8 +240,16 @@ function getSummaryAndState() {
 
 function refreshAnalytics() {
   const { s, dualSum, reconciliation, fullEvents, logEntries, summary } = getSummaryAndState();
-  $("kpiApproaches").textContent = String(reconciliation.observedApproaches);
-  $("kpiDrops").textContent = String(summary.totalDrops);
+  const hostAi=lanSync.config.enabled && lanSync.config.processingMode === "host_ai";
+  const ready=s.useYolo && yoloDetector.ready && !inferenceFailed;
+  const dep=monitor1.crossings.departures+(s.isDual && coordinator.config.linkMode !== "dual_angle" ? monitor2.crossings.departures:0);
+  $("kpiApproaches").textContent = hostAi || !ready ? "—" : `${summary.approaches} / ${dep}`;
+  const slotStatus={off:"не настроена",tooSmall:"недостаточно пикселей: увеличьте зону или приблизьте камеру",calibrating:"калибровка: оставьте щель пустой",uncertain:"помеха, событие не подтверждено",candidate:"виден кандидат",ready:"наблюдение включено"};
+  const slots=s.isDual && coordinator.config.linkMode !== "dual_angle" ? [monitor1,monitor2] : [monitor1];
+  $("kpiDrops").textContent = !hostAi && slots.every(m=>m.config.enableDropCounter && ["ready","candidate","uncertain"].includes(m.slot.status)) ? String(summary.totalDrops) : "—";
+  const observation=hostAi ? "Обработка на хосте. Смотрите показатели на компьютере." :
+    `${!running ? "Камера остановлена." : !ready ? "Детектор людей недоступен или выключен. Изменения фона не считаются людьми." : monitor1.viewUncertain ? "Обзор ненадёжен; движение не подтверждается." : "Детектор людей включён."} Щель: ${slots.map(m=>slotStatus[m.slot.status]).join(" / ")}.`;
+  $("observationBanner").textContent=observation;
   $("kpiDistance").textContent =
     monitor1.lastNearestDistanceM !== null
       ? `~${monitor1.lastNearestDistanceM.toFixed(1)} м`
@@ -316,6 +328,11 @@ function drawOverlay(anonRgba, w, h, monitor, detections, dwells, tsSec, isSecon
   }
 
   const [rx1, ry1, rx2, ry2] = monitor.getRoiRect(w, h);
+  ctx.save(); ctx.lineWidth=1; ctx.strokeStyle="#38bdf8"; ctx.setLineDash([6,4]);
+  for(const frac of [.42,.58]){const y=ry1+(ry2-ry1)*frac;ctx.beginPath();ctx.moveTo(rx1,y);ctx.lineTo(rx2,y);ctx.stroke();}
+  const pane=slotRect([rx1,ry1,rx2,ry2],monitor.config);
+  if(pane){ctx.setLineDash([]);ctx.strokeStyle="#f472b6";ctx.strokeRect(...pane);ctx.fillStyle="#f472b6";ctx.fillText("ЩЕЛЬ",pane[0],Math.max(14,pane[1]-3));}
+  ctx.restore();
   let alert = monitor.isCurrentlyOccluded;
   for (const d of dwells.values()) {
     if (d >= monitor.config.dwellThresholdSec) alert = true;
@@ -377,10 +394,9 @@ function drawOverlay(anonRgba, w, h, monitor, detections, dwells, tsSec, isSecon
       ctx.strokeRect(det.x1, det.y1, det.x2 - det.x1, det.y2 - det.y1);
       ctx.fillStyle = boxCol;
       const distTxt = meta && meta.distanceM ? ` ~${meta.distanceM.toFixed(1)}м` : "";
-      const dropTxt = meta && meta.dropCount > 0 ? ` · Д:${meta.dropCount}` : "";
       const repTxt = meta && meta.repeatAlert ? ` [ПОВТОР x${meta.repeatCount}]` : "";
       const lbl = inRoi
-        ? `ID:${det.trackId}${distTxt}${dropTxt} ${dwell.toFixed(1)}s${repTxt}`
+        ? `ID:${det.trackId}${distTxt} ${dwell.toFixed(1)}s${repTxt}`
         : `ID:${det.trackId} >${monitor.config.maxInteractionDistanceM.toFixed(1)}м`;
       ctx.fillText(lbl, det.x1 + 4, Math.max(18, det.y1 - 6));
     }
@@ -407,7 +423,7 @@ function drawOverlay(anonRgba, w, h, monitor, detections, dwells, tsSec, isSecon
       ctx.fillStyle = "rgba(220, 38, 38, 0.92)";
       ctx.fillRect(0, 28, w, 28);
       ctx.fillStyle = "#ffffff";
-      ctx.fillText("ТРЕВОГА: ПЕРЕКРЫТИЕ ОБЗОРА КАМЕРЫ", 10, 47);
+      ctx.fillText("ОБЗОР НЕНАДЁЖЕН: ПРОВЕРЬТЕ КАМЕРУ", 10, 47);
     }
   }
 }
@@ -421,8 +437,8 @@ async function processLoop(nowMs) {
   lastProcessMs = nowMs;
 
   const s = readSettings();
-  const w = Math.min(640, video.videoWidth || 640);
-  const h = Math.min(480, Math.round((w * (video.videoHeight || 480)) / (video.videoWidth || 640)));
+  const scale = Math.min(1,640 / video.videoWidth,480 / video.videoHeight);
+  const w = Math.max(1,Math.round(video.videoWidth*scale)), h=Math.max(1,Math.round(video.videoHeight*scale));
   if (offscreen.width !== w || offscreen.height !== h) {
     offscreen.width = w;
     offscreen.height = h;
@@ -469,8 +485,9 @@ async function processLoop(nowMs) {
           h,
           s.yoloConf
         );
+        inferenceFailed = false;
       } catch {
-        detections = [];
+        inferenceFailed = true; detections = [];
       }
     }
 
@@ -528,7 +545,8 @@ async function startMonitoring() {
       console.warn("YOLO ONNX unavailable, using baseline object detector:", err);
     }
   }
-  yoloDetector.resetTracker();
+  yoloDetector.resetTracker(); inferenceFailed = false;
+  monitor1.resetObservationContinuity(); monitor2.resetObservationContinuity();
 
   if (s.sourceMode === "file") {
     const file = $("videoFileInput").files?.[0];

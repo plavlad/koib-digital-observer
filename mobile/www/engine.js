@@ -1,3 +1,4 @@
+import { CrossingCounter, SlotObserver } from "./camera_observations.js";
 /**
  * Pure RAM-only Privacy-by-Design KOIB analytics engine for Android & iOS.
  * Zero media/PII disk writes. Works identically in browser/Capacitor WebView and Node tests.
@@ -1142,18 +1143,20 @@ export class KoibMonitor {
       cameraVfovDeg: 55.0,
       personHeightM: 1.7,
       maxInteractionDistanceM: 8.0,
-      enableDropCounter: true,
-      dropMotionThreshold: 14.0,
-      maxDropsPerVisit: 2,
+      nearAtTop: false,
+      enableDropCounter: false, // Off until the operator explicitly frames the slot.
+      slotXPct: 30, slotYPct: 40, slotWPct: 40, slotHPct: 25, slotReverse: false,
       ...config,
     };
-    this.uniqueRoiIds = new Set();
+    this.crossings = new CrossingCounter();
+    this.slot = new SlotObserver();
+    this.viewUncertain = false;
     this.events = [];
     this.activityLog = [];
     this.calibrator = new BaselineCalibrator();
     this.appearanceMemory = new EphemeralSilhouetteMemory();
     this.lastBaselineResult = null;
-    this.untrackedBaselineApproaches = 0;
+    this.foregroundEpisodes = 0;
     this.currentBaselineDwellSec = 0;
     this.totalDrops = 0;
     this.lastNearestDistanceM = null;
@@ -1168,17 +1171,13 @@ export class KoibMonitor {
     this._boothEnterTs = null;
     this._boothLastSeenTs = null;
     this._boothHadAnomaly = false;
-    this._boothVisitDrops = 0;
-    this._boothMultiDropAlerted = false;
-    this._prevMotionGray = null;
-    this._dropPulseActive = false;
-    this._lastDropTs = -999.0;
+
     this._wasCalibratedLogged = false;
     this.syncConfig();
   }
 
   get totalApproaches() {
-    return this.uniqueRoiIds.size + this.untrackedBaselineApproaches;
+    return this.crossings.approaches;
   }
 
   syncConfig() {
@@ -1216,121 +1215,16 @@ export class KoibMonitor {
     return Number(Math.max(0.3, Math.min(15.0, dist)).toFixed(2));
   }
 
-  _updateDropCounter(
-    timestampSec,
-    frameW,
-    frameH,
-    anonRgba,
-    roi,
-    inRangeDetections,
-    baselineOccupied
-  ) {
-    if (!this.config.enableDropCounter || !anonRgba) return;
-    const raw = downscaleRgbaToGray(anonRgba, frameW, frameH, 160, 120);
-    const gray = boxBlurGray(raw, 160, 120, 2);
-    if (!this._prevMotionGray || this._prevMotionGray.length !== gray.length) {
-      this._prevMotionGray = gray;
-      return;
-    }
-
-    const prev = this._prevMotionGray;
-    this._prevMotionGray = gray;
-
-    if (inRangeDetections.length === 0 && !baselineOccupied) {
-      this._dropPulseActive = false;
-      return;
-    }
-
-    const sx = 160.0 / Math.max(1, frameW);
-    const sy = 120.0 / Math.max(1, frameH);
-    let ix1;
-    let iy1;
-    let ix2;
-    let iy2;
-
-    if (inRangeDetections.length > 0) {
-      let bestDet = inRangeDetections[0];
-      let bestArea = -1;
-      for (const d of inRangeDetections) {
-        const a = (d.x2 - d.x1) * (d.y2 - d.y1);
-        if (a > bestArea) {
-          bestArea = a;
-          bestDet = d;
-        }
-      }
-      const bh = bestDet.y2 - bestDet.y1;
-      ix1 = Math.max(0, Math.min(159, Math.round(bestDet.x1 * sx)));
-      ix2 = Math.max(ix1 + 1, Math.min(160, Math.round(bestDet.x2 * sx)));
-      iy1 = Math.max(0, Math.min(119, Math.round((bestDet.y1 + 0.4 * bh) * sy)));
-      iy2 = Math.max(iy1 + 1, Math.min(120, Math.round(bestDet.y2 * sy)));
-    } else {
-      const [rx1, ry1, rx2, ry2] = roi;
-      ix1 = Math.max(0, Math.min(159, Math.round(rx1 * sx)));
-      ix2 = Math.max(ix1 + 1, Math.min(160, Math.round(rx2 * sx)));
-      iy1 = Math.max(0, Math.min(119, Math.round((ry1 + 0.35 * (ry2 - ry1)) * sy)));
-      iy2 = Math.max(iy1 + 1, Math.min(120, Math.round(ry2 * sy)));
-    }
-
-    const vals = [];
-    for (let y = iy1; y < iy2; y++) {
-      for (let x = ix1; x < ix2; x++) {
-        const idx = y * 160 + x;
-        vals.push(Math.abs(gray[idx] - prev[idx]));
-      }
-    }
-    if (vals.length === 0) return;
-    vals.sort((a, b) => a - b);
-    const pIdx = Math.min(vals.length - 1, Math.floor(vals.length * 0.92));
-    const pulseEnergy = vals[pIdx];
-    const thresh = Number(this.config.dropMotionThreshold) || 14.0;
-
-    if (
-      pulseEnergy >= thresh &&
-      !this._dropPulseActive &&
-      timestampSec - this._lastDropTs >= 0.9
-    ) {
-      this._dropPulseActive = true;
-      this._lastDropTs = timestampSec;
-      this.totalDrops += 1;
-      this._boothVisitDrops += 1;
-      for (const det of inRangeDetections) {
-        const v = this._visits.get(det.trackId);
-        if (v) v.dropCount += 1;
-      }
-
-      const maxNorm = Math.max(1, Math.round(this.config.maxDropsPerVisit || 2));
-      if (this._boothVisitDrops > maxNorm && !this._boothMultiDropAlerted) {
-        this._boothMultiDropAlerted = true;
-        this._boothHadAnomaly = true;
-        const distNote =
-          this.lastNearestDistanceM !== null
-            ? `, дистанция ~${this.lastNearestDistanceM.toFixed(1)} м`
-            : "";
-        const details = `За один подход зафиксировано ~${this._boothVisitDrops} опусканий при норме <= ${maxNorm}${distNote}`;
-        const objId =
-          inRangeDetections.length > 0 ? `ID-${inRangeDetections[0].trackId}` : "УРНА-ЗОНА";
-        this.events.push({
-          timecode: formatTimecode(timestampSec),
-          timestampSec,
-          anomalyType: "Множественное опускание в урну за подход",
-          objectId: objId,
-          durationSec: 0,
-          details,
-          cameraName: this.config.cameraName,
-        });
-        const tLbl = formatLogTime(timestampSec, this.config.useWallClockForLog);
-        this._appendLog(
-          timestampSec,
-          `АНОМАЛИЯ — ${tLbl} ${this.config.boothLabel}: Множественное опускание в урну за подход (${details})`,
-          true
-        );
-      }
-    } else if (pulseEnergy <= thresh * 0.45) {
-      this._dropPulseActive = false;
-    }
+  resetObservationContinuity() {
+    this.crossings.reset(); this.slot.reset();
+    this._baselineEpisode = null; this._visits.clear(); this._boothOccupied = false;
+    this._boothEnterTs = null; this._boothLastSeenTs = null;
+    this._occlusionStartTs = null; this._activeOcclusionEvent = null;
+    this.isCurrentlyOccluded = false; this.viewUncertain = false;
   }
 
   startCalibration() {
+    this.resetObservationContinuity();
     this.syncConfig();
     this.calibrator.startCalibration();
     this.lastBaselineResult = null;
@@ -1397,6 +1291,7 @@ export class KoibMonitor {
     if (baselineResult) this.lastBaselineResult = baselineResult;
 
     if (baselineResult && baselineResult.isCalibrating) {
+      this.crossings.reset(); this.slot.reset();
       this._visits.clear();
       this.currentBaselineDwellSec = 0;
       this.lastNearestDistanceM = null;
@@ -1413,10 +1308,13 @@ export class KoibMonitor {
       );
     }
 
-    const occludedNow =
+    const lowQuality =
       meanBrightness < this.config.brightnessThreshold ||
       stdDev < this.config.stdThreshold;
 
+    const sceneReplaced = baselineResult?.isCalibrated && baselineResult.roiDiffPct >= 85;
+    const occludedNow = lowQuality || sceneReplaced;
+    this.viewUncertain = !!occludedNow;
     const roi = this.getRoiRect(frameW, frameH);
     const [rx1, ry1, rx2, ry2] = roi;
     const activeDwells = new Map();
@@ -1424,7 +1322,7 @@ export class KoibMonitor {
     let nearestDist = null;
     this.lastDetMeta.clear();
 
-    for (const det of detections) {
+    for (const det of (occludedNow ? [] : detections)) {
       const cx = (det.x1 + det.x2) / 2;
       const cy = (det.y1 + det.y2) / 2;
       if (cx < rx1 || cx > rx2 || cy < ry1 || cy > ry2) continue;
@@ -1434,7 +1332,7 @@ export class KoibMonitor {
       if (distM > (Number(this.config.maxInteractionDistanceM) || 8.0)) continue;
 
       inRangeDetections.push(det);
-      this.uniqueRoiIds.add(det.trackId);
+
       let visit = this._visits.get(det.trackId);
       if (!visit || timestampSec - visit.lastSeenTs > this.config.flickerGraceSec) {
         visit = {
@@ -1448,7 +1346,6 @@ export class KoibMonitor {
           framesSeen: 0,
           clusterId: null,
           lastDistanceM: distM,
-          dropCount: 0,
         };
         this._visits.set(det.trackId, visit);
       } else {
@@ -1522,7 +1419,7 @@ export class KoibMonitor {
           const ev = {
             timecode: formatTimecode(visit.visitStartTs),
             timestampSec: visit.visitStartTs,
-            anomalyType: "Подозрение на вброс / затянувшийся подход",
+            anomalyType: "Длительное присутствие человека в зоне",
             objectId: `ID-${det.trackId}`,
             durationSec: Number(visit.currentDwellSec.toFixed(1)),
             details: `Пребывание в зоне КОИБ превысило порог ${Math.round(this.config.dwellThresholdSec)} с`,
@@ -1544,7 +1441,6 @@ export class KoibMonitor {
 
       this.lastDetMeta.set(det.trackId, {
         distanceM: distM,
-        dropCount: visit.dropCount,
         repeatCount: visit.repeatCount,
         repeatAlert: visit.repeatAlert,
       });
@@ -1584,7 +1480,7 @@ export class KoibMonitor {
           !this._baselineEpisode.countedUntracked &&
           dwell >= 0.5
         ) {
-          this.untrackedBaselineApproaches += 1;
+          this.foregroundEpisodes += 1;
           this._baselineEpisode.countedUntracked = true;
         }
         if (
@@ -1596,7 +1492,7 @@ export class KoibMonitor {
             const ev = {
               timecode: formatTimecode(this._baselineEpisode.startTs),
               timestampSec: this._baselineEpisode.startTs,
-              anomalyType: "Подозрение на вброс / затянувшийся подход",
+              anomalyType: "Длительное изменение фона (объект не распознан)",
               objectId: "ФОН-ЗОНА",
               durationSec: Number(dwell.toFixed(1)),
               details,
@@ -1627,20 +1523,15 @@ export class KoibMonitor {
       this.currentBaselineDwellSec = 0;
     }
 
-    const occupiedNow = activeDwells.size > 0 || baselineOccupiedNow;
-    this._updateDropCounter(
-      timestampSec,
-      frameW,
-      frameH,
-      anonRgba,
-      roi,
-      inRangeDetections,
-      baselineOccupiedNow
-    );
-    for (const d of inRangeDetections) {
-      const m = this.lastDetMeta.get(d.trackId);
-      const v = this._visits.get(d.trackId);
-      if (m && v) m.dropCount = v.dropCount;
+    const occupiedNow = activeDwells.size > 0;
+    for (const e of this.crossings.observe(timestampSec, inRangeDetections, roi, this.config.nearAtTop)) {
+      const verb=e.direction === "approach" ? "приближение к приёмнику" : "удаление от приёмника";
+      this._appendLog(timestampSec, `${this.config.boothLabel}: ${verb} (пересечение двух линий, ID-${e.trackId})`);
+    }
+    if (occludedNow) this.slot.reset();
+    else if (this.slot.update(timestampSec, anonRgba, frameW, frameH, roi, this.config)) {
+      this.totalDrops++;
+      this._appendLog(timestampSec, `${this.config.boothLabel}: вероятная подача листа (оптическая оценка)`);
     }
 
     if (occupiedNow) {
@@ -1648,8 +1539,6 @@ export class KoibMonitor {
       if (!this._boothOccupied) {
         this._boothOccupied = true;
         this._boothEnterTs = timestampSec;
-        this._boothVisitDrops = 0;
-        this._boothMultiDropAlerted = false;
         this._boothHadAnomaly =
           Array.from(activeDwells.values()).some(
             (d) => d >= this.config.dwellThresholdSec
@@ -1658,7 +1547,7 @@ export class KoibMonitor {
         const tLbl = formatLogTime(timestampSec, this.config.useWallClockForLog);
         this._appendLog(
           timestampSec,
-          `${tLbl} ${this.config.boothLabel} человек зашёл`,
+          `${tLbl} ${this.config.boothLabel} человек обнаружен в зоне`,
           false
         );
       }
@@ -1667,13 +1556,9 @@ export class KoibMonitor {
         const enterTs = this._boothEnterTs ?? this._boothLastSeenTs;
         const dwell = Math.max(0, this._boothLastSeenTs - enterTs);
         const tLbl = formatLogTime(timestampSec, this.config.useWallClockForLog);
-        const dropNote =
-          this.config.enableDropCounter && this._boothVisitDrops > 0
-            ? `, опусканий в урну: ~${this._boothVisitDrops}`
-            : "";
         this._appendLog(
           timestampSec,
-          `${tLbl} ${this.config.boothLabel} человек вышел (в зоне ${dwell.toFixed(1)} с${dropNote})`,
+          `${tLbl} ${this.config.boothLabel} человек больше не виден (в зоне ${dwell.toFixed(1)} с)`,
           false
         );
         if (this._boothHadAnomaly) {
@@ -1683,8 +1568,6 @@ export class KoibMonitor {
         this._boothEnterTs = null;
         this._boothLastSeenTs = null;
         this._boothHadAnomaly = false;
-        this._boothVisitDrops = 0;
-        this._boothMultiDropAlerted = false;
       }
     }
 
@@ -1693,12 +1576,12 @@ export class KoibMonitor {
       const occDur = Math.max(0, timestampSec - this._occlusionStartTs);
       if (occDur >= this.config.occlusionDurationSec) {
         this.isCurrentlyOccluded = true;
-        const details = `Яркость=${meanBrightness.toFixed(1)} (<${Math.round(this.config.brightnessThreshold)}), СКО=${stdDev.toFixed(1)} (<${Math.round(this.config.stdThreshold)})`;
+        const details = sceneReplaced ? "Изменилась почти вся зона наблюдения. Причина по изображению не установлена." : `Яркость: ${meanBrightness.toFixed(1)}, контраст: ${stdDev.toFixed(1)}. Низкая освещённость или перекрытие; причина не установлена.`;
         if (!this._activeOcclusionEvent) {
           const ev = {
             timecode: formatTimecode(this._occlusionStartTs),
             timestampSec: this._occlusionStartTs,
-            anomalyType: "Перекрытие обзора камеры",
+            anomalyType: "Обзор ненадёжен: возможна помеха",
             objectId: "КАМЕРА",
             durationSec: Number(occDur.toFixed(1)),
             details,
@@ -1780,10 +1663,10 @@ export class DualKoibCoordinator {
         const ev = {
           timecode: formatTimecode(this._bothOccludedStartTs),
           timestampSec: this._bothOccludedStartTs,
-          anomalyType: "Синхронное перекрытие обеих камер КОИБ",
+          anomalyType: "Обе зоны: качество обзора недостаточно",
           objectId: "КАМЕРЫ 1+2",
           durationSec: Number(dur.toFixed(1)),
-          details: "Обе камеры одновременно потеряли обзор зоны КОИБ.",
+          details: "Качество изображения обеих зон недостаточно; причина не установлена.",
           cameraName: "СВЯЗКА КОИБ-1+2",
         };
         this.events.push(ev);
@@ -1856,7 +1739,7 @@ export class DualKoibCoordinator {
       let linkStatusLabel = `Синхронная работа двух ракурсов (К1=${a1}, К2=${a2})`;
       if (bothOccluded) {
         linkStatusLevel = "critical";
-        linkStatusLabel = "Критично: синхронное перекрытие обеих камер";
+        linkStatusLabel = "Проверьте обзор обеих зон";
       } else if (this._mismatchEvent || hasCountMismatch) {
         linkStatusLevel = "warning";
         linkStatusLabel = `Внимание: расхождение ракурсов (К1=${a1}, К2=${a2})`;
@@ -1905,7 +1788,7 @@ export class DualKoibCoordinator {
     let linkStatusLabel = `Штатная связка КОИБ-1 + КОИБ-2 (итого ${combined})`;
     if (bothOccluded) {
       linkStatusLevel = "critical";
-      linkStatusLabel = "Критично: синхронное перекрытие обеих камер";
+      linkStatusLabel = "Проверьте обзор обеих зон";
     } else if (hasImbalance) {
       linkStatusLevel = "warning";
       linkStatusLabel = `Предупреждение: дисбаланс нагрузки (КОИБ-1=${a1}, КОИБ-2=${a2})`;
@@ -1971,7 +1854,7 @@ export function generateCsvReport(summary, events, reconciliation) {
     "# Режим приватности: Privacy by Design (только ОЗУ, без сохранения кадров и ПДн)",
     `# Режим камер: ${summary.cameraMode || "1 камера"}`,
     `# Всего подходов к КОИБ: ${summary.approaches || 0}`,
-    `# Зафиксировано опусканий в урну: ${summary.totalDrops || 0}`,
+    `# Вероятных подач листа (оптическая оценка): ${summary.totalDrops || 0}`,
     `# Зафиксировано аномалий: ${fullEvents.length}`,
     `# Бюллетеней по протоколу КОИБ: ${summary.protocolBallots || 0}`,
     `# Бюллетеней на 1 избирателя: ${summary.ballotsPerVoter || 1}`,
@@ -2013,7 +1896,7 @@ export function generateTxtReport(summary, events, reconciliation, activityLog =
     "",
     "[ИТОГОВАЯ СТАТИСТИКА]",
     `- Уникальных подходов к зоне КОИБ: ${summary.approaches || 0}`,
-    `- Зафиксировано опусканий в урну:  ${summary.totalDrops || 0}`,
+    `- Вероятных подач листа (оптическая оценка):  ${summary.totalDrops || 0}`,
     `- Бюллетеней по протоколу КОИБ:    ${summary.protocolBallots || 0}`,
     `- Бюллетеней на 1 избирателя:      ${summary.ballotsPerVoter || 1}`,
     `- Расчётная явка (избирателей):    ${reconciliation.expectedVoters.toFixed(1)}`,
@@ -2125,8 +2008,8 @@ export class LanNodeSync {
       stabilize_camera_shake: monitorConfig.stabilizeCameraShake,
       camera_vfov_deg: monitorConfig.cameraVfovDeg,
       max_interaction_distance_m: monitorConfig.maxInteractionDistanceM,
-      enable_drop_counter: monitorConfig.enableDropCounter,
-      max_drops_per_visit: monitorConfig.maxDropsPerVisit,
+      near_side_bottom: !monitorConfig.nearAtTop,
+      enable_drop_counter: false, // No remote slot calibration on legacy LAN hosts.
       frame_jpeg_b64: frameJpegB64,
     };
   }
