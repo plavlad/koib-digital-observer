@@ -66,6 +66,11 @@ def main() -> int:
     if bundled_weights.is_file():
         os.environ.setdefault("KOIB_MODEL_PATH", str(bundled_weights))
 
+    if getattr(sys, "frozen", False):
+        # The OpenCV loader imports cv2 a second time to find the native module.
+        # In a PyInstaller bundle its native directory must precede the package.
+        sys.OpenCV_REPLACE_SYS_PATH_0 = True
+
     if sys.platform == "darwin":
         if not args.video_only:
             _authorize_macos_camera(0)
