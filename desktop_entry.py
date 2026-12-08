@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import socket
 import sys
@@ -52,6 +53,10 @@ def _authorize_macos_camera(camera_index: int = 0) -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Запуск настольного наблюдателя КОИБ")
+    parser.add_argument("--video-only", action="store_true", help="Не запрашивать доступ к камере при запуске")
+    parser.add_argument("--no-browser", action="store_true", help="Не открывать окно браузера автоматически")
+    args = parser.parse_args()
     root = _bundle_root()
     os.chdir(root)
     if str(root) not in sys.path:
@@ -62,12 +67,15 @@ def main() -> int:
         os.environ.setdefault("KOIB_MODEL_PATH", str(bundled_weights))
 
     if sys.platform == "darwin":
-        _authorize_macos_camera(0)
+        if not args.video_only:
+            _authorize_macos_camera(0)
         os.environ["OPENCV_AVFOUNDATION_SKIP_AUTH"] = "1"
 
     port = _find_free_port(8501)
     url = f"http://127.0.0.1:{port}"
-    threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
+    if not args.no_browser:
+        threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
+    print(f"[KOIB] {url}", flush=True)
 
     from streamlit.web import cli as stcli
 

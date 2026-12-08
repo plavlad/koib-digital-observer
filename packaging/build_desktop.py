@@ -16,9 +16,11 @@ DIST_DIR = ROOT / "dist"
 def _ensure_weights() -> Path:
     weights = ROOT / "yolov8n.pt"
     if not weights.is_file():
-        from ultralytics import YOLO
-
-        YOLO("yolov8n.pt")
+        # Ultralytics saves the downloaded file relative to the process cwd.
+        subprocess.run(
+            [sys.executable, "-c", "from ultralytics import YOLO; YOLO('yolov8n.pt')"],
+            cwd=ROOT, check=True,
+        )
     if not weights.is_file():
         raise FileNotFoundError(f"Expected YOLO weights at {weights}")
     return weights
@@ -27,7 +29,7 @@ def _ensure_weights() -> Path:
 def _patch_macos_plist(app_path: Path) -> None:
     plist_path = app_path / "Contents" / "Info.plist"
     if not plist_path.is_file():
-        return
+        raise FileNotFoundError(plist_path)
     with plist_path.open("rb") as fh:
         plist = plistlib.load(fh)
     plist["CFBundleIdentifier"] = "io.koib.digitalobserver"
@@ -111,6 +113,10 @@ def main() -> int:
     if sys.platform == "darwin":
         app_path = DIST_DIR / "KOIB Digital Observer.app"
         _patch_macos_plist(app_path)
+        # Editing Info.plist invalidates PyInstaller's existing outer signature.
+        # The nested binaries were already signed by PyInstaller.
+        subprocess.run(["codesign", "--force", "--sign", "-", str(app_path)], check=True)
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app_path)], check=True)
         zip_path = DIST_DIR / "KOIB-Digital-Observer-macOS-arm64.zip"
         if zip_path.exists():
             zip_path.unlink()
