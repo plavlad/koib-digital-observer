@@ -30,6 +30,7 @@ from core.monitor import (
 )
 from core.multi_camera import DualKoibConfig, DualKoibCoordinator, DualKoibSummary
 from core.privacy import anonymize_frame, compute_frame_health
+from core.rfdetr_detector import RFDETR_DEFAULT_CONFIDENCE, RFDETRTracker, open_local_rfdetr
 from core.report import (
     build_full_events,
     events_to_dataframe,
@@ -62,9 +63,27 @@ def load_yolo_model(slot: str = "cam1") -> YOLO | None:
     return st.session_state[key]
 
 
-def reset_tracker_state(model: YOLO | None) -> None:
+def _rf_model_path() -> str:
+    return os.environ.get("KOIB_RFDETR_MODEL_PATH", "").strip()
+
+
+def load_desktop_person_model(slot: str) -> YOLO | RFDETRTracker | None:
+    requested = _rf_model_path()
+    if not requested:
+        return load_yolo_model(slot)
+    cached = st.session_state.get("_rfdetr_local_backend")
+    if cached is None or cached[0] != requested:
+        cached = requested, open_local_rfdetr(requested)
+        st.session_state["_rfdetr_local_backend"] = cached
+    # Inference is sequential on the same weights, while identities are never shared.
+    return RFDETRTracker(cached[1])
+
+
+def reset_tracker_state(model: YOLO | RFDETRTracker | None) -> None:
     """Clear Ultralytics persist=True tracker predictor so IDs restart cleanly."""
-    if model is not None:
+    if isinstance(model, RFDETRTracker):
+        model.reset()
+    elif model is not None:
         if hasattr(model, "predictor"):
             model.predictor = None
         model._koib_retry_after = 0.0
@@ -236,7 +255,7 @@ def _process_single_frame(
     raw_frame: np.ndarray,
     ts_sec: float,
     monitor: KoibMonitor,
-    model: YOLO | None,
+    model: YOLO | RFDETRTracker | None,
     conf_threshold: float,
     precomputed_detections: list[Detection] | None = None,
     precomputed_anon: np.ndarray | None = None,
@@ -280,11 +299,14 @@ def _process_single_frame(
             raw_frame, pixel_width=320, silhouette_mode=monitor.config.silhouette_mode,
         )
         try:
-            results = model.track(
-                analysis_frame, persist=True, classes=[0], tracker="bytetrack.yaml",
-                conf=conf_threshold, verbose=False, save=False,
-            )
-            detections = extract_detections(results)
+            if isinstance(model, RFDETRTracker):
+                detections = model.detect(analysis_frame, conf_threshold)
+            else:
+                results = model.track(
+                    analysis_frame, persist=True, classes=[0], tracker="bytetrack.yaml",
+                    conf=conf_threshold, verbose=False, save=False,
+                )
+                detections = extract_detections(results)
         except Exception:
             # Retry inference automatically, but avoid spinning on a broken backend.
             model._koib_retry_after = time.monotonic() + 2.0
@@ -929,12 +951,16 @@ def _render_app(opened: ExitStack) -> None:
                 value=12,
                 step=1,
             )
+            host_ai_node = cluster_role == "Узел-камера" and node_proc_mode == "host_ai"
+            use_rf = bool(_rf_model_path()) and not host_ai_node
             conf_threshold = st.slider(
-                "Порог уверенности детектора людей",
+                "Порог уверенности RF-DETR Nano" if use_rf else "Порог уверенности детектора людей",
                 min_value=0.15,
                 max_value=0.85,
-                value=0.35,
-                step=0.05,
+                value=RFDETR_DEFAULT_CONFIDENCE if use_rf else 0.35,
+                step=0.01 if use_rf else 0.05,
+                disabled=host_ai_node,
+                help="В этом режиме Хост использует порог 0.35." if host_ai_node else None,
             )
             enable_appearance_check = st.toggle(
                 "Повторный силуэт одежды/роста (ОЗУ, без лиц)",
@@ -1106,6 +1132,20 @@ def _render_app(opened: ExitStack) -> None:
             "Запустить", type="primary", icon=":material/play_arrow:", disabled=bool(source_problem),
             help="Начать новый сеанс с нулевыми счётчиками. В режиме Хоста запрос сброса получат и узлы. Сначала экспортируйте предыдущий результат."
         )
+        if started and not host_only and _rf_model_path():
+            try:
+                model1 = load_desktop_person_model("cam1")
+                if separate:
+                    model2 = load_desktop_person_model("cam2")
+            except Exception:
+                # A misconfigured explicit opt-in must not replace a prior report or
+                # silently substitute another model with an incompatible threshold.
+                started = False
+                st.session_state["camera_error"] = (
+                    "Новый сеанс не начат. RF-DETR Nano не загрузилась. "
+                    "Проверьте поддержку Apple Silicon, пакет rfdetr[coreml], путь к .mlpackage и файл метаданных. "
+                    "Для YOLOv8n уберите настройку KOIB_RFDETR_MODEL_PATH."
+                )
         if started:
             try:
                 source1 = _open_source(opened, "КОИБ-1", files1, uploaded_file_1, cam1_index)
@@ -1414,10 +1454,12 @@ def _render_app(opened: ExitStack) -> None:
         if cluster_role == "Хост (главный)" and lan_hub is not None and lan_hub.is_running:
             lan_hub.queue_command_all("reset")
         if not host_only:
-            model1 = load_yolo_model("cam1")
+            if model1 is None:
+                model1 = load_desktop_person_model("cam1")
             reset_tracker_state(model1)
             if separate:
-                model2 = load_yolo_model("cam2")
+                if model2 is None:
+                    model2 = load_desktop_person_model("cam2")
                 reset_tracker_state(model2)
         file_pair = PairedFileReplay(source1, source2) if separate and files1 and files2 else None
         dwells1, dwells2 = {}, {}

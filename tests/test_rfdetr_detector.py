@@ -57,3 +57,21 @@ def test_bad_path_rejected_before_backend_import(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="COCO"):
         detector.open_local_rfdetr(str(package))
+
+
+def test_invalid_opt_in_never_starts_a_camera(monkeypatch, tmp_path):
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("KOIB_RFDETR_MODEL_PATH", str(tmp_path / "missing.mlpackage"))
+    path = Path(__file__).resolve().parents[1] / "app.py"
+    with patch("core.video_source.WebcamSource", side_effect=AssertionError("must not open")):
+        app = AppTest.from_file(str(path), default_timeout=30).run()
+        model_threshold = next(x for x in app.slider if x.label == "Порог уверенности RF-DETR Nano")
+        assert model_threshold.value == pytest.approx(.47)
+        next(x for x in app.button if x.label == "Запустить").click().run()
+    assert not app.exception
+    assert any("RF-DETR Nano не загрузилась" in x.value for x in app.error)
+    assert not app.session_state["running"]
