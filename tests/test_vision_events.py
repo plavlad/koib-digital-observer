@@ -203,3 +203,23 @@ def test_remote_legacy_counts_excluded_and_incomplete_edge_withholds_comparison(
     assert not hub.remote_observation_complete(timeout_sec=0)
     hub._handle_edge_telemetry(current(1, "unsynced-reset"))
     assert not hub.remote_observation_complete()
+
+
+def test_late_edge_excludes_previous_session_and_prevents_full_comparison():
+    from core.lan_hub import LanHubServer
+    from core.vision_events import DIRECTIONAL_COUNT_VERSION
+
+    hub = LanHubServer(host="127.0.0.1")
+    hub.queue_command_all("reset")
+    edge = {"node_id": "late", "measurement_version": DIRECTIONAL_COUNT_VERSION,
+            "observation_session_id": "old", "observation_complete": True, "approaches": 24}
+    assert hub._handle_edge_telemetry(edge)["commands"] == ["reset"]
+    assert hub.total_remote_approaches() == 0
+    assert not hub.remote_observation_complete()
+    new = {**edge, "observation_session_id": "fresh", "approaches": 2}
+    assert hub._handle_edge_telemetry(new)["commands"] == []
+    assert hub.total_remote_approaches() == 2 and not hub.remote_observation_complete()
+    hub.queue_command_all("reset")
+    assert hub._handle_edge_telemetry(new)["commands"] == ["reset"]
+    hub._handle_edge_telemetry({**new, "observation_session_id": "shared", "approaches": 0})
+    assert hub.remote_observation_complete()

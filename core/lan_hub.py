@@ -61,6 +61,7 @@ class RemoteNodeState:
     edge_session_id: str | None = None
     edge_discontinuous: bool = False
     waiting_edge_reset: bool = False
+    missing_session_start: bool = False
     is_occluded: bool = False
     roi_diff_pct: float = 0.0
     is_calibrated: bool = False
@@ -96,6 +97,7 @@ class LanHubServer:
         self._lock = threading.Lock()
         self._yolo_lock = threading.Lock()
         self._nodes: dict[str, RemoteNodeState] = {}
+        self._measurement_started = False
         self._cluster_events: list[AnomalyEvent] = []
         self._cluster_activity_log: list[ActivityLogEntry] = []
         self._sync_occlusion_event: AnomalyEvent | None = None
@@ -276,6 +278,7 @@ class LanHubServer:
                 node_name=node_name,
                 booth_label=booth_label,
                 processing_mode=mode,
+                missing_session_start=self._measurement_started,
             )
             self._nodes[node_id] = node
         else:
@@ -298,11 +301,18 @@ class LanHubServer:
         )
 
         with self._lock:
+            first_report = node_id not in self._nodes
             node = self._get_or_create_node(node_id, node_name, booth_label, "edge")
             received = max(0, int(payload.get("approaches", 0)))
             session_id = payload.get("observation_session_id")
             compatible = (payload.get("measurement_version") == DIRECTIONAL_COUNT_VERSION
                           and isinstance(session_id, str) and 0 < len(session_id) <= 64)
+            if first_report and node.missing_session_start:
+                # A newly joined Edge may bring counts from a different session.
+                node.edge_session_id = session_id if compatible else None
+                node.waiting_edge_reset = True
+                node.pending_commands.append("reset")
+                return {"ok": True, "commands": list(node.pending_commands)}
             if node.waiting_edge_reset:
                 if not compatible or session_id == node.edge_session_id:
                     # Reissue reset after a lost response until a new epoch arrives.
@@ -318,6 +328,7 @@ class LanHubServer:
             node.approaches = received if compatible else 0
             node.legacy_approaches = None if compatible else received
             node.observation_complete = (compatible and not node.edge_discontinuous
+                                         and not node.missing_session_start
                                          and payload.get("observation_complete") is True)
             node.is_occluded = bool(payload.get("is_occluded", False))
             node.roi_diff_pct = float(payload.get("roi_diff_pct", 0.0))
@@ -474,7 +485,7 @@ class LanHubServer:
             node.preview_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
             node.approaches = monitor.total_approaches
             node.legacy_approaches = None
-            node.observation_complete = monitor.observation_complete
+            node.observation_complete = monitor.observation_complete and not node.missing_session_start
             node.is_occluded = monitor.is_currently_occluded
             node.is_calibrated = monitor.calibrator.is_calibrated
             node.roi_diff_pct = baseline_res.roi_diff_pct
@@ -497,12 +508,15 @@ class LanHubServer:
         """Broadcast a control command ('calibrate_zero' or 'reset') to all nodes."""
         with self._lock:
             if command == "reset":
+                self._measurement_started = True
                 self._cluster_events.clear()
                 self._cluster_activity_log.clear()
                 self._sync_occlusion_event = None
                 self._sync_occlusion_start_ts = None
 
             for node in self._nodes.values():
+                if command == "reset":
+                    node.missing_session_start = False
                 if node.processing_mode == "host_ai" and node.monitor is not None:
                     if command == "calibrate_zero":
                         node.monitor.start_calibration()
