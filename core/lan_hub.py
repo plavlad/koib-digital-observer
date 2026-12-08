@@ -70,6 +70,9 @@ class RemoteNodeState:
     activity_log: list[ActivityLogEntry] = field(default_factory=list)
     monitor: KoibMonitor | None = None
     box_tracks: NodeBoxTracks = field(default_factory=NodeBoxTracks)
+    host_frame_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    host_generation: int = 0
+    host_calibrate_pending: bool = False
     pending_commands: list[str] = field(default_factory=list)
     _seen_event_keys: set[tuple[str, str, str, str]] = field(default_factory=set)
     _seen_log_keys: set[tuple[float, str]] = field(default_factory=set)
@@ -284,6 +287,8 @@ class LanHubServer:
         else:
             node.node_name = node_name
             node.booth_label = booth_label
+            if node.processing_mode != mode:
+                node.host_generation += 1
             node.processing_mode = mode
         node.last_seen_monotonic = time.monotonic()
         return node
@@ -387,9 +392,13 @@ class LanHubServer:
         if frame_bgr is None or frame_bgr.size == 0:
             return {"ok": False, "error": "Missing or invalid frame_jpeg_b64"}
 
-        # Upscale small 160x120 anonymized stream to 640x480 with NN for crisp YOLO & HUD
-        if frame_bgr.shape[1] < 320:
-            work_bgr = cv2.resize(frame_bgr, (640, 480), interpolation=cv2.INTER_NEAREST)
+        # Preserve perspective: 16:9 and portrait nodes must not be stretched
+        # to 4:3 before box tracking and distance estimation. Bound the long edge.
+        h, w = frame_bgr.shape[:2]
+        if w < 320 and max(h, w) < 640:
+            scale = min(640 / max(h, w), 4.0)
+            size = max(1, round(w * scale)), max(1, round(h * scale))
+            work_bgr = cv2.resize(frame_bgr, size, interpolation=cv2.INTER_NEAREST)
         else:
             work_bgr = frame_bgr
 
@@ -402,6 +411,26 @@ class LanHubServer:
 
         with self._lock:
             node = self._get_or_create_node(node_id, node_name, booth_label, "host_ai")
+            generation = node.host_generation
+        # Normally a node sends sequentially. If two requests overlap, protect
+        # its mutable calibrator and tracker; never block reset on slow inference.
+        with node.host_frame_lock:
+            return self._process_host_frame(node, generation, payload, work_bgr, ts_sec, mean_b, std_d)
+
+    @staticmethod
+    def _dropped_host_frame(node: RemoteNodeState) -> dict[str, Any]:
+        # A discarded frame must not consume commands belonging to a fresh session.
+        return {"ok": True, "frame_discarded": True, "approaches": node.approaches,
+                "anomalies_count": len(node.events), "commands": []}
+
+    def _process_host_frame(
+        self, node: RemoteNodeState, generation: int, payload: dict[str, Any],
+        work_bgr: np.ndarray, ts_sec: float, mean_b: float, std_d: float,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if generation != node.host_generation:
+                return self._dropped_host_frame(node)
+            node_name, booth_label = node.node_name, node.booth_label
             if node.monitor is None:
                 cfg = MonitorConfig(
                     roi_x_pct=float(payload.get("roi_x_pct", 0.0)),
@@ -409,6 +438,7 @@ class LanHubServer:
                     roi_w_pct=float(payload.get("roi_w_pct", 100.0)),
                     roi_h_pct=float(payload.get("roi_h_pct", 100.0)),
                     dwell_threshold_sec=float(payload.get("dwell_threshold_sec", 15.0)),
+                    auto_calibrate_on_start=bool(payload.get("auto_calibrate_on_start", True)),
                     pixel_width=int(payload.get("pixel_width", 160)),
                     silhouette_mode=bool(payload.get("silhouette_mode", False)),
                     camera_name=node_name,
@@ -422,8 +452,9 @@ class LanHubServer:
                     near_side_bottom=bool(payload.get("near_side_bottom", True)),
                 )
                 node.monitor = KoibMonitor(config=cfg)
-                if bool(payload.get("auto_calibrate_on_start", True)):
+                if cfg.auto_calibrate_on_start or node.host_calibrate_pending:
                     node.monitor.start_calibration()
+                node.host_calibrate_pending = False
             else:
                 node.monitor.config.roi_x_pct = float(
                     payload.get("roi_x_pct", node.monitor.config.roi_x_pct)
@@ -449,7 +480,8 @@ class LanHubServer:
             yolo_cb = self._yolo_detector
             conf_thresh = float(payload.get("conf_threshold", 0.35))
 
-        baseline_res = monitor.evaluate_baseline(work_bgr, ts_sec)
+            # Shared with the calibrate/reset controls; YOLO remains outside the lock.
+            baseline_res = monitor.evaluate_baseline(work_bgr, ts_sec)
 
         detections: list[Detection] = []
         detector_ok = yolo_cb is not None
@@ -462,6 +494,8 @@ class LanHubServer:
                 detections = []
 
         with self._lock:
+            if generation != node.host_generation:
+                return self._dropped_host_frame(node)
             h, w = work_bgr.shape[:2]
             if self._associate_node_boxes:
                 detections = node.box_tracks.update(ts_sec, detections)
@@ -517,17 +551,29 @@ class LanHubServer:
             for node in self._nodes.values():
                 if command == "reset":
                     node.missing_session_start = False
-                if node.processing_mode == "host_ai" and node.monitor is not None:
-                    if command == "calibrate_zero":
+                    node.is_calibrated = node.is_occluded = False
+                    node.roi_diff_pct = 0.0
+                if node.processing_mode == "host_ai":
+                    if command not in {"calibrate_zero", "reset"}:
+                        continue
+                    node.host_generation += 1
+                    node.box_tracks = NodeBoxTracks()
+                    node.observation_complete = False
+                    node.is_calibrated = node.is_occluded = False
+                    node.roi_diff_pct = 0.0
+                    node.preview_rgb = None
+                    node.host_calibrate_pending = command == "calibrate_zero" and node.monitor is None
+                    if command == "calibrate_zero" and node.monitor is not None:
                         node.monitor.start_calibration()
                     elif command == "reset":
-                        cfg = node.monitor.config
-                        node.monitor = KoibMonitor(config=cfg)
+                        if node.monitor is not None:
+                            cfg = node.monitor.config
+                            node.monitor = KoibMonitor(config=cfg)
+                            if cfg.auto_calibrate_on_start:
+                                node.monitor.start_calibration()
                         node.approaches = 0
-                        node.observation_complete = False
                         node.events.clear()
                         node.activity_log.clear()
-                        node.preview_rgb = None
                 else:
                     if command == "reset":
                         node.approaches = 0

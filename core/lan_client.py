@@ -79,8 +79,8 @@ class LanNodeClient:
         if frame_bgr is None or frame_bgr.size == 0:
             return None
         h, w = frame_bgr.shape[:2]
-        target_w = max(64, min(w, int(width)))
-        target_h = max(48, int(round(target_w * h / max(1, w))))
+        target_w = min(w, max(1, int(width)))
+        target_h = max(1, round(target_w * h / w))
         small = cv2.resize(frame_bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
         ok, enc = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
         if not ok:
@@ -154,7 +154,7 @@ class LanNodeClient:
         std_dev: float,
         config: MonitorConfig,
     ) -> tuple[bool, list[str], dict[str, Any]]:
-        """Send an already-pixelated 160x120 JPEG frame to Host for Host-AI processing."""
+        """Send an already-pixelated JPEG to the host without changing its aspect ratio."""
         b64 = self._encode_small_jpeg_b64(anon_bgr, width=config.pixel_width)
         if b64 is None:
             return False, [], {"error": "Encode failed"}

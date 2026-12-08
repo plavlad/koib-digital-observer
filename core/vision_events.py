@@ -21,11 +21,21 @@ class Crossings:
 
     def __init__(self):
         self.tracks: dict[int, _Track] = {}
+        self.last_ts = None
 
     def reset(self):
         self.tracks.clear()
+        self.last_ts = None
 
     def update(self, ts, points, max_gap=MAX_TRACK_FRAME_GAP_SEC):
+        # A codec or retransmitted packet can deliver the very same frame again.
+        # Copies are not independent observations on either side of the line.
+        if self.last_ts is not None:
+            if ts == self.last_ts:
+                return []
+            if ts < self.last_ts:
+                self.reset()  # A restarted clock has no continuity with old IDs.
+        self.last_ts = ts
         self.tracks = {
             k: v for k, v in self.tracks.items() if 0 <= ts - v.seen <= max_gap
         }
