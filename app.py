@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from contextlib import ExitStack
+from copy import copy
+from dataclasses import dataclass
+import secrets
 import socket
 import time
 
@@ -17,6 +20,8 @@ from core.lan_client import LanNodeClient
 from core.lan_hub import LanHubServer
 from core.monitor import (
     Detection,
+    AnomalyEvent,
+    ActivityLogEntry,
     KoibMonitor,
     MonitorConfig,
     ReconciliationResult,
@@ -63,6 +68,90 @@ def reset_tracker_state(model: YOLO | None) -> None:
         if hasattr(model, "predictor"):
             model.predictor = None
         model._koib_retry_after = 0.0
+
+
+@dataclass(frozen=True)
+class ReportNetwork:
+    """Only numeric/text telemetry. Never keep node previews with the final report."""
+    approaches: int = 0
+    complete: bool = True
+    node_count: int = 0
+    events: tuple[AnomalyEvent, ...] = ()
+    activity: tuple[ActivityLogEntry, ...] = ()
+
+    @classmethod
+    def from_hub(cls, hub):
+        if hub is None or not hub.is_running:
+            return cls()
+        nodes = hub.get_nodes_snapshot()
+        return cls(
+            sum(n["approaches"] for n in nodes),
+            hub.remote_observation_complete() and all(n["online"] and n["observation_complete"] for n in nodes),
+            len(nodes),
+            tuple(copy(e) for e in hub.merged_remote_events()),
+            tuple(copy(e) for e in hub.merged_remote_activity_log()),
+        )
+
+
+class _PrimedInput:
+    """Verify one decodable frame *before* replacing a session; replay it exactly once."""
+    def __init__(self, source, label: str):
+        self.source = source
+        first = source.read()
+        if not first[0] or first[1] is None:
+            raise VideoInputError(f"{label}: источник не дал первого кадра. Проверьте подключение или выберите другую запись.")
+        self.first = first
+
+    def read(self):
+        if self.first is not None:
+            item, self.first = self.first, None
+            return item
+        return self.source.read()
+
+
+def _open_source(opened, label, file_mode, upload, camera_index):
+    if file_mode:
+        if upload is None:
+            raise VideoInputError(f"{label}: выберите видеофайл в боковой панели.")
+        src = InMemoryVideoSource(upload.getvalue())
+    else:
+        src = WebcamSource(camera_index=camera_index)
+    opened.callback(src.release)
+    if not src.is_opened():
+        raise VideoInputError(f"{label}: не удалось открыть камеру (индекс {camera_index}). Проверьте индекс и разрешение на камеру в настройках системы.")
+    return _PrimedInput(src, label)
+
+
+def _source_problem(dual, separate, files1, files2, index1, index2, upload1, upload2, role):
+    if dual and role == "Узел-камера":
+        return "Узел передаёт один поток. Выберите одну камеру или автономную обработку двух зон."
+    if separate and files1 != files2:
+        return "Нельзя синхронизировать камеру с файлом: выберите две камеры или две записи с одинаковым началом."
+    if separate and not files1 and index1 == index2:
+        return "Одна камера указана дважды. Выберите «Общая камера 1 (ROI-2)» или другой индекс."
+    if files1 and upload1 is None:
+        return "Выберите видеофайл КОИБ-1 в боковой панели."
+    if files2 and upload2 is None:
+        return "Выберите видеофайл КОИБ-2 в боковой панели."
+    return None
+
+
+def _zone_overlap(first, second):
+    """Fraction of the smaller rectangle shared by two ROIs on the same image."""
+    x1, y1, w1, h1 = first
+    x2, y2, w2, h2 = second
+    w = max(0, min(x1 + w1, x2 + w2) - max(x1, x2))
+    h = max(0, min(y1 + h1, y2 + h2) - max(y1, y2))
+    return w * h / max(1, min(w1*h1, w2*h2))
+
+
+def _span_slider(label, start, default, key):
+    """Streamlit rejects equal min/max when an origin is at the 90% edge."""
+    maximum = 100 - start
+    if maximum == 10:
+        st.caption(f"{label}: 10 (до края кадра)")
+        return 10
+    return st.slider(label, 10, maximum, min(default, maximum), step=1, key=key)
 
 
 def init_session_state() -> None:
@@ -236,6 +325,9 @@ def render_analytics_panel(
     reconciliation: ReconciliationResult,
     is_dual_mode: bool,
     lan_hub: LanHubServer | None = None,
+    *,
+    network: ReportNetwork,
+    local_metrics: bool,
 ) -> None:
     """Render live KPIs, status alerts, anomaly table, activity log, and LAN nodes."""
     if is_dual_mode and monitor2 is not None and coordinator is not None:
@@ -249,128 +341,125 @@ def render_analytics_panel(
         activity_entries = monitor1.activity_log
         last_tc = format_timecode(monitor1.last_timestamp_sec)
 
-    remote_nodes: list[dict] = []
-    remote_approaches = 0
-    if lan_hub is not None and lan_hub.is_running:
-        remote_nodes = lan_hub.get_nodes_snapshot()
-        remote_approaches = sum(n["approaches"] for n in remote_nodes)
-        events = sorted(
-            [*events, *lan_hub.merged_remote_events()],
-            key=lambda ev: ev.timestamp_sec,
-        )
-        activity_entries = sorted(
-            [*activity_entries, *lan_hub.merged_remote_activity_log()],
-            key=lambda entry: entry.timestamp_sec,
-        )
+    remote_nodes = lan_hub.get_nodes_snapshot() if lan_hub is not None and lan_hub.is_running else []
+    remote_approaches = network.approaches
+    events = sorted([*events, *network.events], key=lambda ev: ev.timestamp_sec)
+    activity_entries = sorted([*activity_entries, *network.activity], key=lambda entry: entry.timestamp_sec)
 
     full_events = build_full_events(events, reconciliation, last_tc)
 
-    with metrics_placeholder.container():
-        if is_dual_mode and monitor2 is not None and dual_summary is not None:
-            m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric("Подтверждённые подходы КОИБ-1", dual_summary.approaches_cam1, border=True)
-            m2.metric("Подтверждённые подходы КОИБ-2", dual_summary.approaches_cam2, border=True)
-            m3.metric(
-                "Итого (+сеть)" if remote_nodes else "Итого подходов",
-                dual_summary.combined_approaches + remote_approaches,
-                border=True,
-            )
-            m4.metric("Проходов листа (оценка) / Событий", f"{monitor1.slot_readout} / {len(full_events)}", border=True)
-            m5.metric(
-                "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
-            )
-            st.caption(
-                f"Калибровка «ноль» — КОИБ-1: **{_baseline_status_text(monitor1)}**, "
-                f"КОИБ-2: **{_baseline_status_text(monitor2)}** · "
-                f"Силуэтов в ОЗУ (TTL {monitor1.config.appearance_ttl_min} мин): "
-                f"{monitor1.appearance_memory.active_cluster_count + monitor2.appearance_memory.active_cluster_count}"
-            )
-        else:
-            m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric(
-                "Подходы (+сеть)" if remote_nodes else "Подходы к КОИБ",
-                monitor1.total_approaches + remote_approaches,
-                border=True,
-            )
-            m2.metric("Проходов листа (оценка)", monitor1.slot_readout, border=True)
-            dist_txt = (
-                f"~{monitor1.last_nearest_distance_m:.1f} м"
-                if monitor1.last_nearest_distance_m is not None
-                else "—"
-            )
-            m3.metric("Дистанция", dist_txt, border=True)
-            m4.metric("Аномалии", len(full_events), border=True)
-            m5.metric(
-                "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
-            )
-            st.caption(f"Подтверждённые уходы: {monitor1.confirmed_departures}")
-            st.caption(
-                f"Калибровка «ноль»: **{_baseline_status_text(monitor1)}** · "
-                f"Силуэтов в ОЗУ (TTL {monitor1.config.appearance_ttl_min} мин): "
-                f"{monitor1.appearance_memory.active_cluster_count}"
-            )
-
-    with status_placeholder.container():
-        for m in ([monitor1, monitor2] if is_dual_mode and monitor2 is not None else [monitor1]):
-            if not m.person_detector_available:
-                st.warning(f"{m.config.camera_name}: детектор людей недоступен. Проверьте локальные веса (KOIB_MODEL_PATH). Ошибка обработки кадра будет перепроверена автоматически.")
-            if m.config.enable_drop_counter:
-                st.caption(f"{m.config.camera_name}: оценка прохода листа — {m.slot_status}.")
-        if is_dual_mode and dual_summary is not None:
-            if dual_summary.link_status_level == "critical":
-                st.error(
-                    dual_summary.link_status_label,
-                    title="Связка камер",
-                    icon=":material/error:",
+    if local_metrics:
+        with metrics_placeholder.container():
+            if is_dual_mode and monitor2 is not None and dual_summary is not None:
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Подтверждённые подходы КОИБ-1", dual_summary.approaches_cam1, border=True)
+                m2.metric("Подтверждённые подходы КОИБ-2", dual_summary.approaches_cam2, border=True)
+                m3.metric(
+                    "Итого (+сеть)" if network.node_count else "Итого подходов",
+                    dual_summary.combined_approaches + remote_approaches,
+                    border=True,
                 )
-            elif dual_summary.link_status_level == "warning":
-                st.warning(
-                    dual_summary.link_status_label,
-                    title="Связка камер",
-                    icon=":material/warning:",
+                m4.metric("Проходы листа · КОИБ-1 (оценка)", monitor1.slot_readout, border=True)
+                m5.metric(
+                    "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
                 )
-            elif dual_summary.link_status_level == "ok":
-                st.success(
-                    dual_summary.link_status_label,
-                    title="Связка камер",
-                    icon=":material/check_circle:",
+                st.caption(f"Подтверждённые уходы: КОИБ-1 — {monitor1.confirmed_departures}, КОИБ-2 — {monitor2.confirmed_departures}.")
+                st.caption(
+                    f"Калибровка «ноль» — КОИБ-1: **{_baseline_status_text(monitor1)}**, "
+                    f"КОИБ-2: **{_baseline_status_text(monitor2)}** · "
+                    f"Силуэтов в ОЗУ (TTL {monitor1.config.appearance_ttl_min} мин): "
+                    f"{monitor1.appearance_memory.active_cluster_count + monitor2.appearance_memory.active_cluster_count}"
                 )
             else:
-                st.info(
-                    dual_summary.link_status_label,
-                    title="Связка камер",
-                    icon=":material/info:",
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric(
+                    "Подходы (+сеть)" if network.node_count else "Подходы к КОИБ",
+                    monitor1.total_approaches + remote_approaches,
+                    border=True,
+                )
+                m2.metric("Проходов листа (оценка)", monitor1.slot_readout, border=True)
+                dist_txt = (
+                    f"~{monitor1.last_nearest_distance_m:.1f} м"
+                    if monitor1.last_nearest_distance_m is not None
+                    else "—"
+                )
+                m3.metric("Дистанция", dist_txt, border=True)
+                m4.metric("Аномалии", len(full_events), border=True)
+                m5.metric(
+                    "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
+                )
+                st.caption(f"Подтверждённые уходы: {monitor1.confirmed_departures}")
+                st.caption(
+                    f"Калибровка «ноль»: **{_baseline_status_text(monitor1)}** · "
+                    f"Силуэтов в ОЗУ (TTL {monitor1.config.appearance_ttl_min} мин): "
+                    f"{monitor1.appearance_memory.active_cluster_count}"
                 )
 
-        rec_body = (
-            f"{reconciliation.status_label} — зафиксировано подходов: "
-            f"{reconciliation.observed_approaches}, ожидалось по протоколу: "
-            f"{reconciliation.expected_voters:.1f}"
-        )
-        if reconciliation.level == "critical":
-            st.error(rec_body, title="Сверка явки", icon=":material/error:")
-        elif reconciliation.level == "warning":
-            st.warning(rec_body, title="Сверка явки", icon=":material/warning:")
-        elif reconciliation.level == "ok":
-            st.success(rec_body, title="Сверка явки", icon=":material/check_circle:")
-        else:
-            st.info(rec_body, title="Сверка явки", icon=":material/info:")
+        with status_placeholder.container():
+            for m in ([monitor1, monitor2] if is_dual_mode and monitor2 is not None else [monitor1]):
+                if not m.person_detector_available:
+                    st.warning(f"{m.config.camera_name}: детектор людей недоступен. Проверьте локальные веса (KOIB_MODEL_PATH). Ошибка обработки кадра будет перепроверена автоматически.")
+                if m.config.enable_drop_counter:
+                    st.caption(f"{m.config.camera_name}: оценка прохода листа — {m.slot_status}.")
+                if m.is_currently_occluded:
+                    st.warning(f"{m.config.camera_name}: обзор ненадёжен. Проверьте освещение, резкость и свободна ли линия обзора; причина по кадру не установлена.")
+                elif m.had_observation_gap:
+                    st.caption(f"{m.config.camera_name}: в наблюдении есть пропуск; зарегистрированные события сохранены, полная сверка невозможна.")
+            if is_dual_mode and dual_summary is not None:
+                if dual_summary.link_status_level == "critical":
+                    st.error(
+                        dual_summary.link_status_label,
+                        title="Связка камер",
+                        icon=":material/error:",
+                    )
+                elif dual_summary.link_status_level == "warning":
+                    st.warning(
+                        dual_summary.link_status_label,
+                        title="Связка камер",
+                        icon=":material/warning:",
+                    )
+                elif dual_summary.link_status_level == "ok":
+                    st.success(
+                        dual_summary.link_status_label,
+                        title="Связка камер",
+                        icon=":material/check_circle:",
+                    )
+                else:
+                    st.info(
+                        dual_summary.link_status_label,
+                        title="Связка камер",
+                        icon=":material/info:",
+                    )
 
-    with table_placeholder.container():
-        df = events_to_dataframe(full_events)
-        if df.empty:
-            st.caption("Аномалии за текущую сессию пока не зафиксированы.")
-        else:
-            st.dataframe(
-                df,
-                width="stretch",
-                hide_index=True,
-                alt="Обезличенная таблица зафиксированных аномалий КОИБ с таймкодами",
+            rec_body = (
+                f"{reconciliation.status_label} — зафиксировано подходов: "
+                f"{reconciliation.observed_approaches}, ожидалось по протоколу: "
+                f"{reconciliation.expected_voters:.1f}"
             )
+            if reconciliation.level == "critical":
+                st.error(rec_body, title="Сверка явки", icon=":material/error:")
+            elif reconciliation.level == "warning":
+                st.warning(rec_body, title="Сверка явки", icon=":material/warning:")
+            elif reconciliation.level == "ok":
+                st.success(rec_body, title="Сверка явки", icon=":material/check_circle:")
+            else:
+                st.info(rec_body, title="Сверка явки", icon=":material/info:")
 
-    with log_placeholder.container():
-        recent_entries = activity_entries[-50:]
-        st.code(format_activity_log_text(recent_entries), language=None)
+        with table_placeholder.container():
+            df = events_to_dataframe(full_events)
+            if df.empty:
+                st.caption("Аномалии за текущую сессию пока не зафиксированы.")
+            else:
+                st.dataframe(
+                    df,
+                    width="stretch",
+                    hide_index=True,
+                    alt="Обезличенная таблица зафиксированных аномалий КОИБ с таймкодами",
+                )
+
+        with log_placeholder.container():
+            recent_entries = activity_entries[-50:]
+            st.code(format_activity_log_text(recent_entries), language=None)
 
     if nodes_placeholder is not None:
         with nodes_placeholder.container():
@@ -378,12 +467,14 @@ def render_analytics_panel(
                 st.caption("Запустите режим «Хост (главный)» в боковой панели, чтобы подключать другие ПК и телефоны.")
             elif not remote_nodes:
                 st.info(
-                    f"Хост слушает на **{lan_hub.connect_url}** (PIN `{lan_hub.pin}`). "
+                    f"Хост слушает на **{lan_hub.connect_url}**. "
                     "Укажите этот адрес и PIN на других устройствах в локальной сети или по USB-кабелю.",
                     title="Ожидание устройств",
                     icon=":material/hub:",
                 )
             else:
+                st.caption(f"Сеть сейчас: {sum(n['online'] for n in remote_nodes)} из {len(remote_nodes)} узлов онлайн. "
+                           "Акт остановленного локального сеанса не меняется при обновлении сети.")
                 cols = st.columns(min(2, len(remote_nodes)))
                 for idx, node in enumerate(remote_nodes):
                     with cols[idx % len(cols)]:
@@ -395,6 +486,8 @@ def render_analytics_panel(
                                 f"{status_txt} · {mode_txt} · Подходов: **{node['approaches']}** · "
                                 f"Аномалий: **{node['anomalies_count']}** · Δ нуля: **{node['roi_diff_pct']:.1f}%**"
                             )
+                            if not node["online"] or not node["observation_complete"]:
+                                st.caption("Неполное наблюдение: по этому узлу нельзя подтвердить сверку.")
                             if node.get("legacy_approaches") is not None:
                                 st.caption(f"Старая версия узла: значение {node['legacy_approaches']} исключено из сверки.")
                             if node["preview_rgb"] is not None:
@@ -406,22 +499,13 @@ def render_analytics_panel(
                                 )
 
 
-def _open_webcam_or_error(camera_index: int, label: str) -> WebcamSource | None:
-    src = WebcamSource(camera_index=camera_index)
-    if not src.is_opened():
-        src.release()
-        st.session_state["running"] = False
-        st.session_state["camera_error"] = (
-            f"Не удалось открыть веб-камеру {label} (индекс {camera_index}). "
-            "На macOS запускайте приложение через `python run.py` (или десктоп-приложение) "
-            "и проверьте доступ в «Системные настройки → Конфиденциальность и безопасность → Камера»."
-        )
-        return None
-    return src
-
-
 def main() -> None:
-    """Run the KOIB Digital Observer Streamlit application."""
+    # Streamlit interrupts the script on any rerun. Release even during widget rendering.
+    with ExitStack() as opened:
+        _render_app(opened)
+
+
+def _render_app(opened: ExitStack) -> None:
     init_session_state()
 
     # --- Header & live status badges ---
@@ -431,24 +515,7 @@ def main() -> None:
         "калибровка пустой сцены, связка до двух камер и обработка строго в оперативной памяти."
     )
 
-    with st.container(horizontal=True):
-        if st.session_state["running"]:
-            st.badge(
-                "Мониторинг активен",
-                icon=":material/fiber_manual_record:",
-                color="green",
-            )
-        else:
-            st.badge("Ожидание запуска", icon=":material/pause_circle:", color="gray")
-        st.badge("Privacy by Design (ОЗУ)", icon=":material/lock:", color="blue")
-        active_hub: LanHubServer | None = st.session_state.get("lan_hub")
-        if active_hub is not None and active_hub.is_running:
-            cnt = len(active_hub.get_nodes_snapshot())
-            st.badge(
-                f"Хост LAN: {cnt} узл.",
-                icon=":material/hub:",
-                color="violet",
-            )
+    status_badges = st.empty()
 
     # --- Sidebar configuration (grouped into clear collapsible sections) ---
     with st.sidebar:
@@ -572,38 +639,44 @@ def main() -> None:
             expanded=False,
             icon=":material/hub:",
         ):
+            previous_hub = st.session_state.get("lan_hub")
+            host_is_up = previous_hub is not None and previous_hub.is_running
             cluster_role = st.segmented_control(
                 "Роль устройства",
                 options=["Автономно", "Хост (главный)", "Узел-камера"],
                 default="Автономно",
                 selection_mode="single",
-                key="cluster_role_seg",
+                key="cluster_role_seg", disabled=host_is_up,
+                help="Чтобы сменить роль, сначала остановите действующий Хост.",
             )
             cluster_role = cluster_role or "Автономно"
 
             node_proc_mode = "edge"
             node_host_url = "http://127.0.0.1:8765"
-            node_pin = "1234"
+            node_pin = ""
             node_name_cfg = socket.gethostname()[:24] or "УЗЕЛ-1"
             host_run_yolo = True
 
             if cluster_role == "Хост (главный)":
                 hub_port = int(
                     st.number_input(
-                        "Порт Хоста (TCP)",
+                        "Порт Хоста (TCP)", disabled=host_is_up,
                         min_value=1024,
                         max_value=65535,
                         value=8765,
                         step=1,
                     )
                 )
+                if "generated_hub_pin" not in st.session_state:
+                    st.session_state["generated_hub_pin"] = f"{secrets.randbelow(1_000_000):06d}"
                 hub_pin = st.text_input(
                     "PIN-код доступа в сеть",
-                    value="1234",
-                    key="hub_pin_input",
+                    value=st.session_state["generated_hub_pin"],
+                    help="Нажмите глаз, чтобы увидеть код, и введите его на узле. Используйте доверенную локальную сеть.",
+                    key="hub_pin_input", disabled=host_is_up, type="password",
                 ).strip()
                 host_run_yolo = st.toggle(
-                    "Обрабатывать Host-AI узлы на этом Хосте (YOLOv8n)",
+                    "Обрабатывать кадры узлов на Хосте", disabled=host_is_up,
                     value=True,
                 )
 
@@ -611,8 +684,10 @@ def main() -> None:
                 hub_running = hub_obj is not None and hub_obj.is_running
                 with st.container(horizontal=True):
                     if not hub_running:
-                        if st.button("Запустить Хост", type="primary", icon=":material/cell_tower:"):
-                            hub_yolo_model = load_yolo_model("hub")
+                        if len(hub_pin) < 4:
+                            st.caption("Укажите PIN не короче четырёх символов.")
+                        if st.button("Запустить Хост", type="primary", icon=":material/cell_tower:", disabled=len(hub_pin) < 4):
+                            hub_yolo_model = load_yolo_model("hub") if host_run_yolo else None
 
                             def _hub_detect(frame_bgr: np.ndarray, conf: float) -> list[Detection]:
                                 res = hub_yolo_model.predict(
@@ -651,9 +726,13 @@ def main() -> None:
                                 yolo_detector=_hub_detect if host_run_yolo and hub_yolo_model is not None else None,
                                 associate_node_boxes=True,
                             )
-                            new_hub.start()
-                            st.session_state["lan_hub"] = new_hub
-                            st.rerun()
+                            try:
+                                new_hub.start()
+                            except OSError:
+                                st.error("Хост не запущен. Проверьте, свободен ли выбранный порт, или укажите другой.")
+                            else:
+                                st.session_state["lan_hub"] = new_hub
+                                st.rerun()
                     else:
                         if st.button("Остановить Хост", icon=":material/portable_wifi_off:"):
                             hub_obj.stop()
@@ -662,9 +741,8 @@ def main() -> None:
 
                 hub_obj = st.session_state.get("lan_hub")
                 if hub_obj is not None and hub_obj.is_running:
-                    hub_obj.set_pin(hub_pin)
                     st.success(
-                        f"Адрес для подключения: `{hub_obj.connect_url}` · PIN: `{hub_pin or 'без PIN'}`",
+                        f"Адрес для подключения: `{hub_obj.connect_url}`",
                         title="Хост активен",
                         icon=":material/wifi:",
                     )
@@ -683,8 +761,8 @@ def main() -> None:
                 ).strip()
                 node_pin = st.text_input(
                     "PIN-код Хоста",
-                    value="1234",
-                    key="node_pin_input",
+                    value="",
+                    key="node_pin_input", type="password",
                 ).strip()
                 proc_choice = st.segmented_control(
                     "Где считать ИИ",
@@ -744,6 +822,7 @@ def main() -> None:
         with st.expander(
             "Зоны КОИБ (ROI, %)", expanded=False, icon=":material/crop_free:"
         ):
+            st.caption("Поместите в зону весь путь к урне, а не только саму урну. Для подхода человек должен пройти обе линии в сторону урны; для ухода — в обратную.")
             shared_cam_2 = is_dual_mode and src2_mode == "Общая камера 1 (ROI-2)"
             if not is_dual_mode:
                 full_frame_roi = st.toggle(
@@ -756,12 +835,8 @@ def main() -> None:
                 else:
                     roi1_x = st.slider("Позиция X (%)", 0, 90, 15, step=1, key="r1_x")
                     roi1_y = st.slider("Позиция Y (%)", 0, 90, 15, step=1, key="r1_y")
-                    roi1_w = st.slider(
-                        "Ширина (%)", 10, 100 - roi1_x, min(70, 100 - roi1_x), step=1, key="r1_w"
-                    )
-                    roi1_h = st.slider(
-                        "Высота (%)", 10, 100 - roi1_y, min(70, 100 - roi1_y), step=1, key="r1_h"
-                    )
+                    roi1_w = _span_slider("Ширина (%)", roi1_x, 70, "r1_w")
+                    roi1_h = _span_slider("Высота (%)", roi1_y, 70, "r1_h")
                 roi2_x, roi2_y, roi2_w, roi2_h = 53, 20, 42, 65
             else:
                 def_x1 = 0 if shared_cam_2 else 0
@@ -769,44 +844,16 @@ def main() -> None:
                 st.caption("Зона КОИБ-1")
                 roi1_x = st.slider("КОИБ-1 X (%)", 0, 90, def_x1, step=1, key="r1_d_x")
                 roi1_y = st.slider("КОИБ-1 Y (%)", 0, 90, 0, step=1, key="r1_d_y")
-                roi1_w = st.slider(
-                    "КОИБ-1 Ширина (%)",
-                    10,
-                    100 - roi1_x,
-                    min(def_w1, 100 - roi1_x),
-                    step=1,
-                    key="r1_d_w",
-                )
-                roi1_h = st.slider(
-                    "КОИБ-1 Высота (%)",
-                    10,
-                    100 - roi1_y,
-                    min(100, 100 - roi1_y),
-                    step=1,
-                    key="r1_d_h",
-                )
+                roi1_w = _span_slider("КОИБ-1 Ширина (%)", roi1_x, def_w1, "r1_d_w")
+                roi1_h = _span_slider("КОИБ-1 Высота (%)", roi1_y, 100, "r1_d_h")
 
                 def_x2 = 52 if shared_cam_2 else 0
                 def_w2 = 48 if shared_cam_2 else 100
                 st.caption("Зона КОИБ-2")
                 roi2_x = st.slider("КОИБ-2 X (%)", 0, 90, def_x2, step=1, key="r2_d_x")
                 roi2_y = st.slider("КОИБ-2 Y (%)", 0, 90, 0, step=1, key="r2_d_y")
-                roi2_w = st.slider(
-                    "КОИБ-2 Ширина (%)",
-                    10,
-                    100 - roi2_x,
-                    min(def_w2, 100 - roi2_x),
-                    step=1,
-                    key="r2_d_w",
-                )
-                roi2_h = st.slider(
-                    "КОИБ-2 Высота (%)",
-                    10,
-                    100 - roi2_y,
-                    min(100, 100 - roi2_y),
-                    step=1,
-                    key="r2_d_h",
-                )
+                roi2_w = _span_slider("КОИБ-2 Ширина (%)", roi2_x, def_w2, "r2_d_w")
+                roi2_h = _span_slider("КОИБ-2 Высота (%)", roi2_y, 100, "r2_d_h")
 
         with st.expander(
             "Калибровка «нуля», свет и тряска", expanded=False, icon=":material/contrast:"
@@ -883,7 +930,7 @@ def main() -> None:
                 step=1,
             )
             conf_threshold = st.slider(
-                "Порог уверенности YOLOv8n",
+                "Порог уверенности детектора людей",
                 min_value=0.15,
                 max_value=0.85,
                 value=0.35,
@@ -936,9 +983,14 @@ def main() -> None:
             )
             near_side = st.selectbox("Ближняя сторона зоны движения", ("Снизу", "Сверху"),
                                      help="Камера закреплена. Ноги должны последовательно пересечь две линии зоны.")
+            near_side_2 = (st.selectbox("Ближняя сторона КОИБ-2", ("Снизу", "Сверху"),
+                                       help="Настройте относительно второй зоны или второго ракурса; ориентация может отличаться.")
+                           if is_dual_mode else near_side)
             enable_drop_counter = st.toggle("Оценка прохода листа через щель (эксперимент)", value=False,
                                             help="Поддерживает один видимый светлый лист. Настраивайте на чистой пустой щели; текст листа и отметки не должны попадать в кадр.")
             sx, sy, sw, sh, slot_direction = 35, 40, 30, 20, "Вниз"
+            if enable_drop_counter and silhouette_mode:
+                st.info("В режиме ЧБ проходы листов не считаются. Выключите «Только силуэты / ЧБ» для эксперимента.")
             if enable_drop_counter:
                 st.caption("Камера 1: поместите щель на среднюю линию рамки. После настройки калибруйте на пустой сцене.")
                 l, r = st.columns(2)
@@ -988,7 +1040,6 @@ def main() -> None:
         appearance_similarity_threshold=float(appearance_similarity_threshold),
         camera_vfov_deg=float(camera_vfov_deg),
         max_interaction_distance_m=float(max_interaction_distance_m),
-        near_side_bottom=near_side == "Снизу",
     )
 
     cfg1 = MonitorConfig(
@@ -997,6 +1048,7 @@ def main() -> None:
         roi_w_pct=float(roi1_w),
         roi_h_pct=float(roi1_h),
         camera_name="КОИБ-1",
+        near_side_bottom=near_side == "Снизу",
         enable_drop_counter=bool(enable_drop_counter),
         slot_roi_pct=(sx, sy, sw, sh),
         slot_inward_down=slot_direction == "Вниз",
@@ -1015,6 +1067,7 @@ def main() -> None:
         roi_w_pct=float(roi2_w),
         roi_h_pct=float(roi2_h),
         camera_name="КОИБ-2",
+        near_side_bottom=near_side_2 == "Снизу",
         booth_label=booth2_label,
         use_wall_clock_for_log=use_wall_2,
         **common_kwargs,
@@ -1024,23 +1077,50 @@ def main() -> None:
     monitor2: KoibMonitor = st.session_state["monitor2"]
     coordinator: DualKoibCoordinator = st.session_state["coordinator"]
 
-    monitor1.config = cfg1
-    monitor1.sync_calibrator_config()
-    monitor2.config = cfg2
-    monitor2.sync_calibrator_config()
-    coordinator.config = DualKoibConfig(link_mode=link_mode)
 
     model1 = model2 = None  # Load only for a newly started local inference session.
 
     lan_hub: LanHubServer | None = st.session_state.get("lan_hub")
 
+    separate = is_dual_mode and src2_mode != "Общая камера 1 (ROI-2)"
+    files1 = src1_mode != "Веб-камера"
+    files2 = separate and src2_mode != "Веб-камера (индекс 1+)"
+    host_only = cluster_role == "Узел-камера" and node_proc_mode == "host_ai"
+    source_problem = _source_problem(is_dual_mode, separate, files1, files2, cam1_index, cam2_index,
+                                     uploaded_file_1, uploaded_file_2, cluster_role)
+    source1 = source2 = None
+    if shared_cam_2:
+        if link_mode == "dual_angle":
+            source_problem = "Две зоны одной камеры не дают независимых ракурсов. Для сверки ракурсов укажите второй источник."
+        else:
+            area1, area2 = (roi1_x, roi1_y, roi1_w, roi1_h), (roi2_x, roi2_y, roi2_w, roi2_h)
+            if area1 == area2:
+                source_problem = "Зоны двух КОИБ на общем кадре совпадают: один подход может попасть в сумму дважды. Разведите зоны."
+            elif _zone_overlap(area1, area2) > 0:
+                st.warning("Зоны двух КОИБ на общем кадре пересекаются. Разведите маршруты, чтобы не посчитать один подход дважды.")
+    if source_problem:
+        st.info(source_problem, icon=":material/settings:")
     # --- Top action toolbar ---
     with st.container(horizontal=True):
         started = st.button(
-            "Запустить", type="primary", icon=":material/play_arrow:",
+            "Запустить", type="primary", icon=":material/play_arrow:", disabled=bool(source_problem),
             help="Начать новый сеанс с нулевыми счётчиками. В режиме Хоста запрос сброса получат и узлы. Сначала экспортируйте предыдущий результат."
         )
         if started:
+            try:
+                source1 = _open_source(opened, "КОИБ-1", files1, uploaded_file_1, cam1_index)
+                if separate:
+                    source2 = _open_source(opened, "КОИБ-2", files2, uploaded_file_2, cam2_index)
+            except (VideoInputError, cv2.error, OSError) as exc:
+                started = False
+                reason = str(exc) if isinstance(exc, VideoInputError) else "Проверьте источник видео и разрешение на его использование."
+                st.session_state["camera_error"] = f"Новый сеанс не начат. {reason}"
+        if started:
+            st.session_state["capture_layout"] = (is_dual_mode, link_mode, host_only)
+            st.session_state["source_label"] = selected_source_label
+            st.session_state["node_last_sync_msg"] = None
+            st.session_state.pop("final_network", None)
+            st.session_state.pop("last_dual_summary", None)
             st.session_state["camera_error"] = None
             st.session_state.pop("capture_notice", None)
             st.session_state["running"] = True
@@ -1060,7 +1140,7 @@ def main() -> None:
             # open the file again, replaying its first frames on the same counters.
             st.session_state["running"] = False
             monitor1.had_observation_gap = True
-            if is_dual_mode:
+            if st.session_state.get("capture_layout", (False,))[0]:
                 monitor2.had_observation_gap = True
             st.session_state["capture_notice"] = "Наблюдение остановлено. Предыдущий результат доступен для экспорта. «Запустить» начнёт новый сеанс."
         if st.button("Остановить", icon=":material/stop:"):
@@ -1073,6 +1153,8 @@ def main() -> None:
                 lan_hub.queue_command_all("calibrate_zero")
         if st.button("Сбросить сессию", icon=":material/restart_alt:"):
             st.session_state["running"] = False
+            for key in ("capture_layout", "final_network", "last_dual_summary", "node_last_sync_msg"):
+                st.session_state.pop(key, None)
             st.session_state.pop("capture_notice", None)
             st.session_state.pop("calibrate_on_next_start", None)
             st.session_state["monitor1"] = KoibMonitor(config=cfg1)
@@ -1095,87 +1177,64 @@ def main() -> None:
     if st.session_state.get("capture_notice"):
         st.info(st.session_state["capture_notice"])
 
-    # --- Workspace layout ---
+    # Controls above describe the *next* acquisition. The report below describes
+    # what was actually observed, even if the user edits geometry or camera mode.
+    has_session = "capture_layout" in st.session_state
+    if has_session:
+        is_dual_mode, link_mode, host_only = st.session_state["capture_layout"]
+        state_label = "Наблюдение активно" if st.session_state["running"] else "Последний сеанс"
+        with status_badges.container(horizontal=True):
+            st.badge(state_label, color="green" if st.session_state["running"] else "gray")
+            st.text(st.session_state["source_label"])
+        st.caption("Параметры камер, зон и детектора применяются при следующем запуске. Числа протокола можно уточнить после наблюдения.")
+    else:
+        status_badges.info("Выберите источник и нажмите «Запустить». До запуска камера закрыта; результатов наблюдения ещё нет.")
+
+    # Keep metrics and reports full-width. Five counters inside half a screen hid
+    # numbers and labels on small laptops; only previews/status need adjacent panes.
+    if st.session_state.get("camera_error"):
+        st.error(st.session_state["camera_error"], title="Ошибка источника", icon=":material/videocam_off:")
     if is_dual_mode:
         vcol1, vcol2 = st.columns(2, gap="medium")
-        with vcol1:
-            with st.container(border=True):
-                st.subheader("КОИБ-1", icon=":material/videocam:")
-                video_placeholder_1 = st.empty()
-        with vcol2:
-            with st.container(border=True):
-                st.subheader("КОИБ-2", icon=":material/videocam:")
-                video_placeholder_2 = st.empty()
-        if st.session_state.get("camera_error"):
-            st.error(
-                st.session_state["camera_error"],
-                title="Ошибка камеры",
-                icon=":material/videocam_off:",
-            )
-
-        metrics_placeholder = st.empty()
-        status_placeholder = st.empty()
-        tab_anomalies, tab_log, tab_nodes, tab_export = st.tabs(
-            [
-                ":material/warning: Журнал аномалий",
-                ":material/list_alt: Общий лог активности",
-                ":material/devices: Подключённые устройства",
-                ":material/download: Экспорт акта",
-            ]
-        )
-        with tab_anomalies:
-            table_placeholder = st.empty()
-        with tab_log:
-            log_placeholder = st.empty()
-        with tab_nodes:
-            if st.button("Обновить список устройств", icon=":material/refresh:", key="refresh_nodes_dual"):
-                st.rerun()
-            nodes_placeholder = st.empty()
-        with tab_export:
-            export_placeholder = st.empty()
+        with vcol1.container(border=True):
+            st.subheader("КОИБ-1", icon=":material/videocam:")
+            video_placeholder_1 = st.empty()
+        with vcol2.container(border=True):
+            st.subheader("КОИБ-2", icon=":material/videocam:")
+            video_placeholder_2 = st.empty()
+        metrics_placeholder, status_placeholder = st.empty(), st.empty()
     else:
-        left_col, right_col = st.columns([1.25, 1.0], gap="large")
-        with left_col:
-            with st.container(border=True):
-                st.subheader("Видеопоток КОИБ-1", icon=":material/videocam:")
-                video_placeholder_1 = st.empty()
-                video_placeholder_2 = None
-            if st.session_state.get("camera_error"):
-                st.error(
-                    st.session_state["camera_error"],
-                    title="Ошибка камеры",
-                    icon=":material/videocam_off:",
-                )
-        with right_col:
-            metrics_placeholder = st.empty()
+        left, right = st.columns([1.25, 1.0], gap="medium")
+        with left.container(border=True):
+            st.subheader("Видеопоток КОИБ-1", icon=":material/videocam:")
+            video_placeholder_1, video_placeholder_2 = st.empty(), None
+        with right:
             status_placeholder = st.empty()
-            tab_anomalies, tab_log, tab_nodes, tab_export = st.tabs(
-                [
-                    ":material/warning: Журнал аномалий",
-                    ":material/list_alt: Общий лог активности",
-                    ":material/devices: Подключённые устройства",
-                    ":material/download: Экспорт акта",
-                ]
-            )
-            with tab_anomalies:
-                table_placeholder = st.empty()
-            with tab_log:
-                log_placeholder = st.empty()
-            with tab_nodes:
-                if st.button("Обновить список устройств", icon=":material/refresh:", key="refresh_nodes_single"):
-                    st.rerun()
-                nodes_placeholder = st.empty()
-            with tab_export:
-                export_placeholder = st.empty()
+            if not has_session:
+                st.markdown("**Перед запуском**")
+                st.markdown("1. Закрепите камеру: в кадре должны быть видны ноги и путь человека к урне.\n"
+                            "2. В «Зоны КОИБ» задайте область движения, а в настройках дистанции выберите ближнюю сторону.\n"
+                            "3. Для оценки листа отдельно включите эксперимент и откалибруйте пустую щель. "
+                            "Одна отметка означает видимый проход, а не число листов в пачке.")
+        metrics_placeholder = st.empty()
+
+    tab_anomalies, tab_log, tab_nodes, tab_export = st.tabs([
+        ":material/warning: Журнал аномалий", ":material/list_alt: Общий лог активности",
+        ":material/devices: Подключённые устройства", ":material/download: Экспорт акта",
+    ])
+    table_placeholder, log_placeholder = tab_anomalies.empty(), tab_log.empty()
+    with tab_nodes:
+        if st.button("Обновить список устройств", icon=":material/refresh:", key="refresh_nodes",
+                     disabled=st.session_state["running"],
+                     help="Во время наблюдения список уже обновляется автоматически."):
+            st.rerun()
+        nodes_placeholder = st.empty()
+    export_placeholder = tab_export.empty()
 
     def build_summary_and_reconciliation() -> tuple[DualKoibSummary | None, ReconciliationResult, dict]:
-        remote_app = (
-            lan_hub.total_remote_approaches()
-            if lan_hub is not None and lan_hub.is_running
-            else 0
-        )
+        remote_app = network.approaches
         if is_dual_mode:
-            dual_sum = coordinator.evaluate(
+            dual_sum = st.session_state.get("last_dual_summary") or coordinator.evaluate(
                 timestamp_sec=max(monitor1.last_timestamp_sec, monitor2.last_timestamp_sec),
                 monitor1=monitor1,
                 monitor2=monitor2,
@@ -1191,7 +1250,7 @@ def main() -> None:
                 protocol_ballots=protocol_ballots,
                 ballots_per_voter=ballots_per_voter,
                 observation_complete=(monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete)
-                                      and (lan_hub is None or not lan_hub.is_running or lan_hub.remote_observation_complete())),
+                                      and network.complete),
             )
             summary = {
                 "source_name": st.session_state["source_label"],
@@ -1199,7 +1258,7 @@ def main() -> None:
                     "2 камеры (два КОИБа)"
                     if link_mode == "two_koibs"
                     else "2 камеры (два ракурса одного КОИБ)"
-                ),
+                ) + (" + Хост LAN" if network.node_count else ""),
                 "calibration_status": (
                     f"КОИБ-1: {_baseline_status_text(monitor1)}; "
                     f"КОИБ-2: {_baseline_status_text(monitor2)}"
@@ -1222,11 +1281,11 @@ def main() -> None:
             protocol_ballots=protocol_ballots,
             ballots_per_voter=ballots_per_voter,
             observation_complete=(monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete)
-                                      and (lan_hub is None or not lan_hub.is_running or lan_hub.remote_observation_complete())),
+                                      and network.complete),
         )
         summary = {
             "source_name": st.session_state["source_label"],
-            "camera_mode": "1 камера (КОИБ-1)" + (" + Хост LAN" if remote_app else ""),
+            "camera_mode": "1 камера (КОИБ-1)" + (" + Хост LAN" if network.node_count else ""),
             "calibration_status": _baseline_status_text(monitor1),
             "approaches": observed,
             "total_drops": monitor1.slot_readout,
@@ -1236,6 +1295,8 @@ def main() -> None:
         }
         return None, rec, summary
 
+    network = (st.session_state.get("final_network") or ReportNetwork()) if not st.session_state["running"] else ReportNetwork()
+    local_metrics = has_session and not host_only
     dual_summary, reconciliation, _ = build_summary_and_reconciliation()
     render_analytics_panel(
         metrics_placeholder,
@@ -1249,10 +1310,26 @@ def main() -> None:
         dual_summary,
         reconciliation,
         is_dual_mode=is_dual_mode,
-        lan_hub=lan_hub,
+        lan_hub=lan_hub, network=network, local_metrics=local_metrics,
     )
+    if has_session and host_only:
+        status_placeholder.info("Это узел передачи: детектор, счётчики и акт находятся на Хосте. Здесь отображается только пикселизированный кадр.")
+    transmission_status = st.empty()
+    def show_last_sync():
+        synced = st.session_state.get("node_last_sync_msg")
+        if synced is True:
+            transmission_status.caption("Хост подтвердил последнюю отправку.")
+        elif synced is False:
+            transmission_status.warning("Хост не подтвердил последнюю отправку. Проверьте адрес, PIN и сеть; показатели на Хосте могут быть неполными.")
+    show_last_sync()
 
     def render_export_buttons() -> None:
+        if not local_metrics:
+            export_placeholder.caption("Акт появится после локального наблюдения." if not has_session else "Акт формируется на Хосте.")
+            return
+        if st.session_state["running"]:
+            export_placeholder.caption("Экспорт станет доступен после остановки наблюдения или окончания записи.")
+            return
         _, rec_now, summary_now = build_summary_and_reconciliation()
         if is_dual_mode:
             ev_now = coordinator.merged_events(monitor1, monitor2)
@@ -1260,15 +1337,8 @@ def main() -> None:
         else:
             ev_now = monitor1.events
             log_now = monitor1.activity_log
-        if lan_hub is not None and lan_hub.is_running:
-            ev_now = sorted(
-                [*ev_now, *lan_hub.merged_remote_events()],
-                key=lambda e: e.timestamp_sec,
-            )
-            log_now = sorted(
-                [*log_now, *lan_hub.merged_remote_activity_log()],
-                key=lambda l: l.timestamp_sec,
-            )
+        ev_now = sorted([*ev_now, *network.events], key=lambda e: e.timestamp_sec)
+        log_now = sorted([*log_now, *network.activity], key=lambda entry: entry.timestamp_sec)
         csv_bytes = generate_csv_report(summary_now, ev_now, rec_now)
         txt_bytes = generate_txt_report(
             summary_now, ev_now, rec_now, activity_log=log_now
@@ -1284,21 +1354,21 @@ def main() -> None:
                     label="Акт видеоаналитики (.csv)",
                     data=csv_bytes,
                     file_name="koib_analytics_act.csv",
-                    mime="text/csv",
+                    mime="text/csv", on_click="ignore",
                     icon=":material/table_view:",
                 )
                 st.download_button(
                     label="Акт видеоаналитики (.txt)",
                     data=txt_bytes,
                     file_name="koib_analytics_act.txt",
-                    mime="text/plain",
+                    mime="text/plain", on_click="ignore",
                     icon=":material/description:",
                 )
                 st.download_button(
                     label="Общий лог активности (.txt)",
                     data=log_bytes,
                     file_name="koib_activity_log.txt",
-                    mime="text/plain",
+                    mime="text/plain", on_click="ignore",
                     icon=":material/receipt_long:",
                 )
 
@@ -1312,7 +1382,9 @@ def main() -> None:
             )
         else:
             video_placeholder_1.info(
-                f"Нажмите **«Запустить»** (оставьте зону КОИБ пустой на первые {calib_duration:.1f} с для калибровки «нуля»).",
+                (f"Оставьте зону КОИБ пустой на первые {calib_duration:.1f} с для калибровки «нуля»."
+                 if auto_calibrate or st.session_state.get("calibrate_on_next_start")
+                 else "Автокалибровка выключена. Эталон пустой сцены не будет построен."),
                 title="Готово к запуску",
                 icon=":material/info:",
             )
@@ -1333,63 +1405,14 @@ def main() -> None:
         render_export_buttons()
         return
 
+    render_export_buttons()  # running: a short status, never a zero-frame download
     # --- Active inference loop ---
-    source1 = source2 = None
-    opened = ExitStack()
     try:
-        separate = is_dual_mode and src2_mode != "Общая камера 1 (ROI-2)"
-        files1 = src1_mode != "Веб-камера"
-        files2 = separate and src2_mode != "Веб-камера (индекс 1+)"
-        host_only = cluster_role == "Узел-камера" and node_proc_mode == "host_ai"
-        if is_dual_mode and cluster_role == "Узел-камера":
-            raise VideoInputError("Узел передаёт один поток. Выберите одну камеру или автономную обработку двух зон.")
-        if separate and files1 != files2:
-            raise VideoInputError("Нельзя синхронизировать камеру с файлом: выберите две камеры или две записи с одинаковым началом.")
-        if separate and not files1 and cam1_index == cam2_index:
-            raise VideoInputError("Один видеоисточник указан дважды. Выберите «Общая камера 1 (ROI-2)» или другой индекс.")
-        if src1_mode == "Веб-камера":
-            source1 = _open_webcam_or_error(cam1_index, "КОИБ-1")
-            if source1 is None:
-                st.rerun()
-        else:
-            if uploaded_file_1 is None:
-                st.session_state["running"] = False
-                video_placeholder_1.warning(
-                    "Сначала загрузите локальный видеофайл КОИБ-1 (.mp4 или .avi) в боковой панели.",
-                    title="Файл не выбран",
-                    icon=":material/warning:",
-                )
-                render_export_buttons()
-                return
-            source1 = InMemoryVideoSource(uploaded_file_1.getvalue())
-        opened.callback(source1.release)
-
-        if is_dual_mode and src2_mode != "Общая камера 1 (ROI-2)":
-            if src2_mode == "Веб-камера (индекс 1+)":
-                source2 = _open_webcam_or_error(cam2_index, "КОИБ-2")
-                if source2 is None:
-                    st.rerun()
-            else:
-                if uploaded_file_2 is None:
-                    st.session_state["running"] = False
-                    if video_placeholder_2 is not None:
-                        video_placeholder_2.warning(
-                            "Сначала загрузите локальный видеофайл КОИБ-2 (.mp4 или .avi).",
-                            title="Файл не выбран",
-                            icon=":material/warning:",
-                        )
-                    render_export_buttons()
-                    return
-                source2 = InMemoryVideoSource(uploaded_file_2.getvalue())
-            opened.callback(source2.release)
-
-        st.session_state["source_label"] = selected_source_label
         previous_client = st.session_state.get("lan_client")
         if cluster_role == "Узел-камера" and previous_client is not None:
             previous_client.reset_cursors()
         if cluster_role == "Хост (главный)" and lan_hub is not None and lan_hub.is_running:
             lan_hub.queue_command_all("reset")
-        render_export_buttons()
         if not host_only:
             model1 = load_yolo_model("cam1")
             reset_tracker_state(model1)
@@ -1422,6 +1445,8 @@ def main() -> None:
                     if file_pair.has_tail:
                         monitor1.had_observation_gap = monitor2.had_observation_gap = True
                         st.session_state["capture_notice"] = "Общий интервал двух записей закончился. Несовпадающий остаток не включён в сравнение."
+                    else:
+                        st.session_state["capture_notice"] = "Обе записи обработаны до конца общего интервала."
                     st.session_state["running"] = False
                     break
                 raw_frame_1, ts_sec_1 = tick[0] or (None, monitor1.last_timestamp_sec)
@@ -1433,6 +1458,9 @@ def main() -> None:
                         monitor1.had_observation_gap = True
                         st.session_state["last_frame_rgb_1"] = None
                         st.session_state["camera_error"] = "Поток КОИБ-1 прерван или не содержит доступных кадров."
+                    else:
+                        st.session_state["capture_notice"] = ("Запись обработана до конца. Проверяйте результат на Хосте." if host_only
+                                                              else "Запись обработана до конца. Результат доступен во вкладке экспорта.")
                     st.session_state["running"] = False
                     break
 
@@ -1448,6 +1476,9 @@ def main() -> None:
                     ok_send, cmds, _ = lan_client.send_pixelated_frame(
                         anon_1, ts_sec_1, mean_b, std_d, cfg1
                     )
+                    if ok_send != st.session_state.get("node_last_sync_msg"):
+                        st.session_state["node_last_sync_msg"] = ok_send
+                        show_last_sync()
                     if ok_send and "reset" in cmds:
                         monitor1 = KoibMonitor(config=cfg1)
                         st.session_state["monitor1"] = monitor1
@@ -1477,6 +1508,9 @@ def main() -> None:
                 if cluster_role == "Узел-камера" and lan_client is not None and frame_counter % 5 == 0:
                     prev_bgr = cv2.cvtColor(annotated_rgb_1, cv2.COLOR_RGB2BGR)
                     ok_tel, cmds = lan_client.send_telemetry(monitor1, preview_bgr=prev_bgr)
+                    if ok_tel != st.session_state.get("node_last_sync_msg"):
+                        st.session_state["node_last_sync_msg"] = ok_tel
+                        show_last_sync()
                     if ok_tel:
                         if "calibrate_zero" in cmds:
                             monitor1.start_calibration()
@@ -1556,6 +1590,8 @@ def main() -> None:
                     max(ts_sec_1, ts_sec_2), monitor1, monitor2, dwells1, dwells2
                 )
 
+            if dual_sum_live is not None:
+                st.session_state["last_dual_summary"] = dual_sum_live
             if frame_counter % 3 == 0:
                 if lan_hub is not None and lan_hub.is_running:
                     lan_hub.check_cluster_anomalies(
@@ -1563,11 +1599,8 @@ def main() -> None:
                         timestamp_sec=ts_sec_1,
                         use_wall_clock=cfg1.use_wall_clock_for_log,
                     )
-                remote_app_live = (
-                    lan_hub.total_remote_approaches()
-                    if lan_hub is not None and lan_hub.is_running
-                    else 0
-                )
+                network = ReportNetwork.from_hub(lan_hub)
+                remote_app_live = network.approaches
                 observed_now = (
                     dual_sum_live.combined_approaches
                     if dual_sum_live is not None
@@ -1578,7 +1611,7 @@ def main() -> None:
                     protocol_ballots=protocol_ballots,
                     ballots_per_voter=ballots_per_voter,
                     observation_complete=(monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete)
-                                      and (lan_hub is None or not lan_hub.is_running or lan_hub.remote_observation_complete())),
+                                      and network.complete),
                 )
                 render_analytics_panel(
                     metrics_placeholder,
@@ -1592,7 +1625,7 @@ def main() -> None:
                     dual_sum_live,
                     rec_live,
                     is_dual_mode=is_dual_mode,
-                    lan_hub=lan_hub,
+                    lan_hub=lan_hub, network=network, local_metrics=local_metrics,
                 )
 
             frame_counter += 1
@@ -1607,7 +1640,7 @@ def main() -> None:
         st.session_state["last_frame_rgb_1"] = st.session_state["last_frame_rgb_2"] = None
         st.session_state["camera_error"] = str(error) if isinstance(error, VideoInputError) else "Ошибка захвата или обработки кадра OpenCV. Проверьте источник."
     finally:
-        opened.close()
+        st.session_state["final_network"] = ReportNetwork.from_hub(lan_hub)
 
     if not st.session_state["running"]:
         st.rerun()
