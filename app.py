@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+from contextlib import ExitStack
 import socket
 import time
 
@@ -30,7 +32,7 @@ from core.report import (
     generate_csv_report,
     generate_txt_report,
 )
-from core.video_source import InMemoryVideoSource, WebcamSource
+from core.video_source import InMemoryVideoSource, WebcamSource, PairedFileReplay, VideoInputError
 
 st.set_page_config(
     page_title="Цифровой наблюдатель КОИБ",
@@ -44,16 +46,23 @@ def load_yolo_model(slot: str = "cam1") -> YOLO | None:
     key = f"_yolo_model_{slot}"
     if key not in st.session_state:
         try:
-            st.session_state[key] = YOLO(os.environ.get("KOIB_MODEL_PATH", "yolov8n.pt"))
+            # A monitoring session must not unexpectedly download weights or send
+            # any camera data off-device. The bundled launcher supplies this path.
+            candidate = Path(os.environ.get("KOIB_MODEL_PATH", str(Path(__file__).with_name("yolov8n.pt")))).expanduser()
+            if not candidate.is_file():
+                return None
+            st.session_state[key] = YOLO(str(candidate))
         except (OSError, ValueError, RuntimeError):
             return None
     return st.session_state[key]
 
 
-def reset_tracker_state(model: YOLO) -> None:
+def reset_tracker_state(model: YOLO | None) -> None:
     """Clear Ultralytics persist=True tracker predictor so IDs restart cleanly."""
-    if hasattr(model, "predictor"):
-        model.predictor = None
+    if model is not None:
+        if hasattr(model, "predictor"):
+            model.predictor = None
+        model._koib_retry_after = 0.0
 
 
 def init_session_state() -> None:
@@ -144,6 +153,7 @@ def _process_single_frame(
     precomputed_anon: np.ndarray | None = None,
     precomputed_health: tuple[float, float] | None = None,
     precomputed_detector_ok: bool = True,
+    other_roi_active: bool = False,
 ) -> tuple[np.ndarray, dict[int, float], list[Detection]]:
     """Run health check, zero-baseline comparison, RAM anonymization, and YOLO tracking."""
     mean_brightness, std_dev = (
@@ -170,20 +180,25 @@ def _process_single_frame(
     elif model is None:
         detector_ok = False
         detections = []
-    elif baseline_res.is_calibrating:
+    elif baseline_res.is_calibrating and not other_roi_active:
+        detections = []
+    elif time.monotonic() < float(getattr(model, "_koib_retry_after", 0.0)):
+        detector_ok = False
         detections = []
     else:
-        analysis_frame = anonymize_frame(
-            raw_frame, pixel_width=max(320, monitor.config.pixel_width),
-            silhouette_mode=monitor.config.silhouette_mode,
+        # For configured preview widths >=320 the two pixelated copies are identical.
+        analysis_frame = anon_frame if monitor.config.pixel_width >= 320 else anonymize_frame(
+            raw_frame, pixel_width=320, silhouette_mode=monitor.config.silhouette_mode,
         )
         try:
             results = model.track(
                 analysis_frame, persist=True, classes=[0], tracker="bytetrack.yaml",
-                conf=conf_threshold, verbose=False,
+                conf=conf_threshold, verbose=False, save=False,
             )
             detections = extract_detections(results)
         except Exception:
+            # Retry inference automatically, but avoid spinning on a broken backend.
+            model._koib_retry_after = time.monotonic() + 2.0
             detector_ok = False
             detections = []
 
@@ -298,7 +313,7 @@ def render_analytics_panel(
     with status_placeholder.container():
         for m in ([monitor1, monitor2] if is_dual_mode and monitor2 is not None else [monitor1]):
             if not m.person_detector_available:
-                st.warning(f"{m.config.camera_name}: детектор людей недоступен. Изменения фона не считаются подходами.")
+                st.warning(f"{m.config.camera_name}: детектор людей недоступен. Проверьте локальные веса (KOIB_MODEL_PATH). Ошибка обработки кадра будет перепроверена автоматически.")
             if m.config.enable_drop_counter:
                 st.caption(f"{m.config.camera_name}: оценка прохода листа — {m.slot_status}.")
         if is_dual_mode and dual_summary is not None:
@@ -380,6 +395,8 @@ def render_analytics_panel(
                                 f"{status_txt} · {mode_txt} · Подходов: **{node['approaches']}** · "
                                 f"Аномалий: **{node['anomalies_count']}** · Δ нуля: **{node['roi_diff_pct']:.1f}%**"
                             )
+                            if node.get("legacy_approaches") is not None:
+                                st.caption(f"Старая версия узла: значение {node['legacy_approaches']} исключено из сверки.")
                             if node["preview_rgb"] is not None:
                                 st.image(
                                     node["preview_rgb"],
@@ -491,7 +508,7 @@ def main() -> None:
                     key="upload_1",
                 )
                 src1_label = (
-                    f"КОИБ-1: {uploaded_file_1.name}"
+                    "КОИБ-1: локальный видеофайл"
                     if uploaded_file_1 is not None
                     else "КОИБ-1: файл не выбран"
                 )
@@ -536,7 +553,7 @@ def main() -> None:
                         key="upload_2",
                     )
                     src2_label = (
-                        f"КОИБ-2: {uploaded_file_2.name}"
+                        "КОИБ-2: локальный видеофайл"
                         if uploaded_file_2 is not None
                         else "КОИБ-2: файл не выбран"
                     )
@@ -546,9 +563,9 @@ def main() -> None:
                     ).strip()
                     or "кабинка 2"
                 )
-                st.session_state["source_label"] = f"{src1_label} | {src2_label}"
+                selected_source_label = f"{src1_label} | {src2_label}"
             else:
-                st.session_state["source_label"] = src1_label
+                selected_source_label = src1_label
 
         with st.expander(
             "Сеть и объединение устройств",
@@ -1013,40 +1030,51 @@ def main() -> None:
     monitor2.sync_calibrator_config()
     coordinator.config = DualKoibConfig(link_mode=link_mode)
 
-    model1 = load_yolo_model("cam1")
-    model2 = load_yolo_model("cam2") if is_dual_mode else None
+    model1 = model2 = None  # Load only for a newly started local inference session.
 
     lan_hub: LanHubServer | None = st.session_state.get("lan_hub")
 
     # --- Top action toolbar ---
     with st.container(horizontal=True):
-        if st.button(
-            "Запустить",
-            type="primary",
-            icon=":material/play_arrow:",
-        ):
+        started = st.button(
+            "Запустить", type="primary", icon=":material/play_arrow:",
+            help="Начать новый сеанс с нулевыми счётчиками. В режиме Хоста запрос сброса получат и узлы. Сначала экспортируйте предыдущий результат."
+        )
+        if started:
             st.session_state["camera_error"] = None
+            st.session_state.pop("capture_notice", None)
             st.session_state["running"] = True
-            monitor1.restart_tracking()
-            if is_dual_mode:
-                monitor2.restart_tracking()
-            reset_tracker_state(model1)
-            if model2 is not None:
-                reset_tracker_state(model2)
-            if auto_calibrate:
+            st.session_state["last_frame_rgb_1"] = st.session_state["last_frame_rgb_2"] = None
+            # A file re-open begins at frame zero; a new camera must not inherit
+            # counters, track IDs, appearance memory, slot or perimeter calibration.
+            monitor1 = st.session_state["monitor1"] = KoibMonitor(config=cfg1)
+            monitor2 = st.session_state["monitor2"] = KoibMonitor(config=cfg2)
+            coordinator = st.session_state["coordinator"] = DualKoibCoordinator(config=DualKoibConfig(link_mode=link_mode))
+            force_calibration = st.session_state.pop("calibrate_on_next_start", False)
+            if auto_calibrate or force_calibration:
                 monitor1.start_calibration()
-            if is_dual_mode and auto_calibrate:
-                monitor2.start_calibration()
+                if is_dual_mode:
+                    monitor2.start_calibration()
+        elif st.session_state["running"]:
+            # Streamlit re-executes the script after widget changes. Never silently
+            # open the file again, replaying its first frames on the same counters.
+            st.session_state["running"] = False
+            monitor1.had_observation_gap = True
+            if is_dual_mode:
+                monitor2.had_observation_gap = True
+            st.session_state["capture_notice"] = "Наблюдение остановлено. Предыдущий результат доступен для экспорта. «Запустить» начнёт новый сеанс."
         if st.button("Остановить", icon=":material/stop:"):
             st.session_state["running"] = False
-        if st.button("Калибровать «ноль»", icon=":material/center_focus_strong:"):
-            monitor1.start_calibration()
-            if is_dual_mode:
-                monitor2.start_calibration()
+        if st.button("Калибровать «ноль»", icon=":material/center_focus_strong:",
+                     help="Запланировать новую калибровку пустой зоны на следующий запуск."):
+            st.session_state["calibrate_on_next_start"] = True
+            st.session_state["capture_notice"] = "Оставьте зону пустой и нажмите «Запустить» для нового сеанса с калибровкой."
             if lan_hub is not None and lan_hub.is_running:
                 lan_hub.queue_command_all("calibrate_zero")
         if st.button("Сбросить сессию", icon=":material/restart_alt:"):
             st.session_state["running"] = False
+            st.session_state.pop("capture_notice", None)
+            st.session_state.pop("calibrate_on_next_start", None)
             st.session_state["monitor1"] = KoibMonitor(config=cfg1)
             st.session_state["monitor2"] = KoibMonitor(config=cfg2)
             st.session_state["coordinator"] = DualKoibCoordinator(
@@ -1063,6 +1091,9 @@ def main() -> None:
             if st.session_state.get("lan_client") is not None:
                 st.session_state["lan_client"].reset_cursors()
             st.rerun()
+
+    if st.session_state.get("capture_notice"):
+        st.info(st.session_state["capture_notice"])
 
     # --- Workspace layout ---
     if is_dual_mode:
@@ -1159,7 +1190,8 @@ def main() -> None:
                 observed_approaches=observed,
                 protocol_ballots=protocol_ballots,
                 ballots_per_voter=ballots_per_voter,
-                observation_complete=monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete),
+                observation_complete=(monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete)
+                                      and (lan_hub is None or not lan_hub.is_running or lan_hub.remote_observation_complete())),
             )
             summary = {
                 "source_name": st.session_state["source_label"],
@@ -1189,7 +1221,8 @@ def main() -> None:
             observed_approaches=observed,
             protocol_ballots=protocol_ballots,
             ballots_per_voter=ballots_per_voter,
-            observation_complete=monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete),
+            observation_complete=(monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete)
+                                      and (lan_hub is None or not lan_hub.is_running or lan_hub.remote_observation_complete())),
         )
         summary = {
             "source_name": st.session_state["source_label"],
@@ -1301,9 +1334,19 @@ def main() -> None:
         return
 
     # --- Active inference loop ---
-    source1 = None
-    source2 = None
+    source1 = source2 = None
+    opened = ExitStack()
     try:
+        separate = is_dual_mode and src2_mode != "Общая камера 1 (ROI-2)"
+        files1 = src1_mode != "Веб-камера"
+        files2 = separate and src2_mode != "Веб-камера (индекс 1+)"
+        host_only = cluster_role == "Узел-камера" and node_proc_mode == "host_ai"
+        if is_dual_mode and cluster_role == "Узел-камера":
+            raise VideoInputError("Узел передаёт один поток. Выберите одну камеру или автономную обработку двух зон.")
+        if separate and files1 != files2:
+            raise VideoInputError("Нельзя синхронизировать камеру с файлом: выберите две камеры или две записи с одинаковым началом.")
+        if separate and not files1 and cam1_index == cam2_index:
+            raise VideoInputError("Один видеоисточник указан дважды. Выберите «Общая камера 1 (ROI-2)» или другой индекс.")
         if src1_mode == "Веб-камера":
             source1 = _open_webcam_or_error(cam1_index, "КОИБ-1")
             if source1 is None:
@@ -1319,6 +1362,7 @@ def main() -> None:
                 render_export_buttons()
                 return
             source1 = InMemoryVideoSource(uploaded_file_1.getvalue())
+        opened.callback(source1.release)
 
         if is_dual_mode and src2_mode != "Общая камера 1 (ROI-2)":
             if src2_mode == "Веб-камера (индекс 1+)":
@@ -1337,8 +1381,23 @@ def main() -> None:
                     render_export_buttons()
                     return
                 source2 = InMemoryVideoSource(uploaded_file_2.getvalue())
+            opened.callback(source2.release)
 
+        st.session_state["source_label"] = selected_source_label
+        previous_client = st.session_state.get("lan_client")
+        if cluster_role == "Узел-камера" and previous_client is not None:
+            previous_client.reset_cursors()
+        if cluster_role == "Хост (главный)" and lan_hub is not None and lan_hub.is_running:
+            lan_hub.queue_command_all("reset")
         render_export_buttons()
+        if not host_only:
+            model1 = load_yolo_model("cam1")
+            reset_tracker_state(model1)
+            if separate:
+                model2 = load_yolo_model("cam2")
+                reset_tracker_state(model2)
+        file_pair = PairedFileReplay(source1, source2) if separate and files1 and files2 else None
+        dwells1, dwells2 = {}, {}
         frame_counter = 0
         lan_client: LanNodeClient | None = None
         if cluster_role == "Узел-камера":
@@ -1357,14 +1416,25 @@ def main() -> None:
                 lan_client.booth_label = booth1_label
 
         while st.session_state["running"]:
-            ok1, raw_frame_1, ts_sec_1 = source1.read()
-            if not ok1 or raw_frame_1 is None:
-                if src1_mode == "Веб-камера":
-                    st.session_state["camera_error"] = (
-                        "Поток с веб-камеры КОИБ-1 прерван или не вернул кадр."
-                    )
-                st.session_state["running"] = False
-                break
+            if file_pair is not None:
+                tick = file_pair.read()
+                if tick is None:
+                    if file_pair.has_tail:
+                        monitor1.had_observation_gap = monitor2.had_observation_gap = True
+                        st.session_state["capture_notice"] = "Общий интервал двух записей закончился. Несовпадающий остаток не включён в сравнение."
+                    st.session_state["running"] = False
+                    break
+                raw_frame_1, ts_sec_1 = tick[0] or (None, monitor1.last_timestamp_sec)
+                raw_frame_2, ts_sec_2 = tick[1] or (None, monitor2.last_timestamp_sec)
+            else:
+                ok1, raw_frame_1, ts_sec_1 = source1.read()
+                if not ok1 or raw_frame_1 is None:
+                    if not files1 or not frame_counter:
+                        monitor1.had_observation_gap = True
+                        st.session_state["last_frame_rgb_1"] = None
+                        st.session_state["camera_error"] = "Поток КОИБ-1 прерван или не содержит доступных кадров."
+                    st.session_state["running"] = False
+                    break
 
             if cluster_role == "Узел-камера" and node_proc_mode == "host_ai" and lan_client is not None:
                 mean_b, std_d = compute_frame_health(raw_frame_1)
@@ -1429,6 +1499,7 @@ def main() -> None:
                     conf_threshold,
                     precomputed_anon=shared_anon,
                     precomputed_health=shared_health,
+                    other_roi_active=not monitor2.calibrator.is_calibrating,
                 )
                 annotated_rgb_2, dwells2, _ = _process_single_frame(
                     raw_frame_1,
@@ -1462,37 +1533,25 @@ def main() -> None:
                     ts_sec_1, monitor1, monitor2, dwells1, dwells2
                 )
             else:
-                assert source2 is not None and model2 is not None
-                ok2, raw_frame_2, ts_sec_2 = source2.read()
-                annotated_rgb_1, dwells1, _ = _process_single_frame(
-                    raw_frame_1, ts_sec_1, monitor1, model1, conf_threshold
-                )
-                del raw_frame_1
-                st.session_state["last_frame_rgb_1"] = annotated_rgb_1
-                video_placeholder_1.image(
-                    annotated_rgb_1,
-                    channels="RGB",
-                    width="stretch",
-                    alt="Текущий обезличенный видеопоток КОИБ-1 с зоной ROI и таймерами",
-                )
-
-                if ok2 and raw_frame_2 is not None:
-                    annotated_rgb_2, dwells2, _ = _process_single_frame(
-                        raw_frame_2, ts_sec_2, monitor2, model2, conf_threshold
-                    )
-                    del raw_frame_2
+                if file_pair is None:
+                    ok2, raw_frame_2, ts_sec_2 = source2.read()
+                    if not ok2 or raw_frame_2 is None:
+                        monitor2.had_observation_gap = True
+                        st.session_state["last_frame_rgb_2"] = None
+                        st.session_state["camera_error"] = "Поток КОИБ-2 прерван. Совместное наблюдение остановлено; показатели не считаются полными."
+                        st.session_state["running"] = False
+                        break
+                if raw_frame_1 is not None:
+                    annotated_rgb_1, dwells1, _ = _process_single_frame(raw_frame_1, ts_sec_1, monitor1, model1, conf_threshold)
+                    st.session_state["last_frame_rgb_1"] = annotated_rgb_1
+                    video_placeholder_1.image(annotated_rgb_1, channels="RGB", width="stretch", alt="Обезличенный поток КОИБ-1")
+                    del raw_frame_1
+                if raw_frame_2 is not None:
+                    annotated_rgb_2, dwells2, _ = _process_single_frame(raw_frame_2, ts_sec_2, monitor2, model2, conf_threshold)
                     st.session_state["last_frame_rgb_2"] = annotated_rgb_2
                     if video_placeholder_2 is not None:
-                        video_placeholder_2.image(
-                            annotated_rgb_2,
-                            channels="RGB",
-                            width="stretch",
-                            alt="Текущий обезличенный видеопоток КОИБ-2 с зоной ROI и таймерами",
-                        )
-                else:
-                    dwells2 = {}
-                    ts_sec_2 = ts_sec_1
-
+                        video_placeholder_2.image(annotated_rgb_2, channels="RGB", width="stretch", alt="Обезличенный поток КОИБ-2")
+                    del raw_frame_2
                 dual_sum_live = coordinator.evaluate(
                     max(ts_sec_1, ts_sec_2), monitor1, monitor2, dwells1, dwells2
                 )
@@ -1518,7 +1577,8 @@ def main() -> None:
                     observed_approaches=observed_now,
                     protocol_ballots=protocol_ballots,
                     ballots_per_voter=ballots_per_voter,
-                    observation_complete=monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete),
+                    observation_complete=(monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete)
+                                      and (lan_hub is None or not lan_hub.is_running or lan_hub.remote_observation_complete())),
                 )
                 render_analytics_panel(
                     metrics_placeholder,
@@ -1539,11 +1599,15 @@ def main() -> None:
             if src1_mode == "Веб-камера":
                 time.sleep(0.01)
 
+    except (VideoInputError, cv2.error) as error:
+        monitor1.had_observation_gap = True
+        if is_dual_mode:
+            monitor2.had_observation_gap = True
+        st.session_state["running"] = False
+        st.session_state["last_frame_rgb_1"] = st.session_state["last_frame_rgb_2"] = None
+        st.session_state["camera_error"] = str(error) if isinstance(error, VideoInputError) else "Ошибка захвата или обработки кадра OpenCV. Проверьте источник."
     finally:
-        if source1 is not None:
-            source1.release()
-        if source2 is not None:
-            source2.release()
+        opened.close()
 
     if not st.session_state["running"]:
         st.rerun()
