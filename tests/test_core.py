@@ -119,7 +119,7 @@ def test_koib_monitor_occlusion_anomaly_2() -> None:
     monitor.update(4.5, 640, 480, [], mean_brightness=8.0, std_dev=1.5)
     assert monitor.is_currently_occluded
     assert len(monitor.events) == 1
-    assert monitor.events[0].anomaly_type == "Перекрытие обзора камеры"
+    assert monitor.events[0].anomaly_type == "Ненадёжный обзор камеры"
     assert monitor.events[0].duration_sec == 3.5
 
     # Recovery clears active occlusion state
@@ -161,7 +161,7 @@ def test_reports_generation() -> None:
 
     csv_text = generate_csv_report(summary, monitor.events, rec).decode("utf-8-sig")
     assert "Цифровой наблюдатель КОИБ" in csv_text
-    assert "Подозрение на вброс" in csv_text
+    assert "Длительное присутствие в зоне" in csv_text
     assert "Расхождение сверки явки" in csv_text
 
     txt_text = generate_txt_report(summary, monitor.events, rec).decode("utf-8")
@@ -301,7 +301,7 @@ def test_monitor_baseline_fallback_and_no_double_count() -> None:
         monitor.update(float(t), 320, 240, [], 120.0, 35.0, baseline_result=b_res)
 
     assert monitor.untracked_baseline_approaches == 1
-    assert monitor.total_approaches == 1
+    assert monitor.total_approaches == 0
     assert len(monitor.events) == 1
     assert monitor.events[0].object_id == "ФОН-ЗОНА"
 
@@ -318,15 +318,15 @@ def test_monitor_baseline_fallback_and_no_double_count() -> None:
 
     assert monitor.unique_roi_ids == {12}
     assert monitor.untracked_baseline_approaches == 1
-    assert monitor.total_approaches == 2
+    assert monitor.total_approaches == 0
 
 
 def test_dual_koib_coordinator_two_koibs_and_dual_angle() -> None:
     # Mode 1: two_koibs (КОИБ-1 + КОИБ-2)
     m1 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-1"))
     m2 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-2"))
-    m1.unique_roi_ids = {1, 2, 3, 4, 5, 6, 7, 8, 9}
-    m2.unique_roi_ids = {10}
+    m1.confirmed_approaches = 9
+    m2.confirmed_approaches = 1
     m1.is_currently_occluded = True
     m2.is_currently_occluded = True
 
@@ -336,14 +336,14 @@ def test_dual_koib_coordinator_two_koibs_and_dual_angle() -> None:
     assert summary.both_occluded
     assert summary.link_status_level == "critical"
     anomaly_types = {ev.anomaly_type for ev in coord.events}
-    assert "Синхронное перекрытие обеих камер КОИБ" in anomaly_types
+    assert "Одновременно ненадёжный обзор обеих камер КОИБ" in anomaly_types
     assert "Дисбаланс нагрузки между КОИБ-1 и КОИБ-2" in anomaly_types
 
     # Mode 2: dual_angle (cross-verification of one KOIB)
     a1 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-1"))
     a2 = KoibMonitor(config=MonitorConfig(camera_name="КОИБ-2"))
-    a1.unique_roi_ids = {1, 2, 3}
-    a2.unique_roi_ids = {1, 2, 3}
+    a1.confirmed_approaches = 3
+    a2.confirmed_approaches = 3
     coord_angle = DualKoibCoordinator(
         config=DualKoibConfig(link_mode="dual_angle", angle_mismatch_duration_sec=4.0)
     )
@@ -387,7 +387,7 @@ def test_report_includes_camera_column_and_dual_metadata() -> None:
     }
     txt = generate_txt_report(summary, coord.merged_events(m1, m2), rec).decode("utf-8")
     assert "КОИБ-1=5, КОИБ-2=5" in txt
-    assert "Синхронное перекрытие обеих камер КОИБ" in txt
+    assert "Одновременно ненадёжный обзор обеих камер КОИБ" in txt
 
 
 def test_baseline_ignores_global_and_directional_lighting_changes() -> None:
@@ -454,17 +454,22 @@ def test_activity_log_enter_exit_and_anomaly() -> None:
     monitor = KoibMonitor(config=cfg)
     det = [Detection(track_id=4, x1=260, y1=160, x2=380, y2=320)]
 
-    # Person enters and stays past 5s threshold
-    for t in range(0, 7):
+    # Direction is observed before the dwell, not inferred from appearing.
+    far = [Detection(track_id=4, x1=260, y1=80, x2=380, y2=160)]
+    for t, box in ((0.0, far), (0.25, far), (0.5, det), (0.75, det)):
+        monitor.update(t, 640, 480, box, 120.0, 35.0)
+    for t in np.arange(1, 6.01, 0.25):
         monitor.update(float(t), 640, 480, det, mean_brightness=120.0, std_dev=35.0)
 
-    # Person exits (empty for > flicker_grace_sec)
+    # Reverse crossing, then leave the frame.
+    monitor.update(6.25, 640, 480, far, 120.0, 35.0)
+    monitor.update(6.5, 640, 480, far, 120.0, 35.0)
     monitor.update(7.5, 640, 480, [], mean_brightness=120.0, std_dev=35.0)
     monitor.update(9.0, 640, 480, [], mean_brightness=120.0, std_dev=35.0)
 
     log_text = format_activity_log_text(monitor.activity_log)
-    assert "кабинка 3 человек зашёл" in log_text
-    assert "кабинка 3 человек вышел" in log_text
+    assert "кабинка 3 человек приблизился" in log_text
+    assert "кабинка 3 человек отошёл" in log_text
     assert "АНОМАЛИЯ" in log_text
 
     rec = calculate_reconciliation(1, 1, 1)
@@ -481,7 +486,7 @@ def test_activity_log_enter_exit_and_anomaly() -> None:
         activity_log=monitor.activity_log,
     ).decode("utf-8")
     assert "[ОБЩИЙ ЛОГ АКТИВНОСТИ]" in txt
-    assert "кабинка 3 человек зашёл" in txt
+    assert "кабинка 3 человек приблизился" in txt
 
 
 def _make_person_frame(
@@ -608,7 +613,10 @@ def test_lan_hub_pin_auth_and_edge_node_sync() -> None:
             )
         )
         det = [Detection(track_id=10, x1=260, y1=160, x2=380, y2=320)]
-        for t in range(0, 7):
+        farther = [Detection(track_id=10, x1=260, y1=30, x2=380, y2=150)]
+        for t, box in ((0.0, farther), (0.25, farther), (0.5, det), (0.75, det)):
+            node_mon.update(t, 640, 480, box, 120.0, 35.0)
+        for t in range(1, 7):
             node_mon.update(float(t), 640, 480, det, 120.0, 35.0)
         preview = np.full((240, 320, 3), 120, dtype=np.uint8)
 
@@ -621,7 +629,7 @@ def test_lan_hub_pin_auth_and_edge_node_sync() -> None:
         assert ok_send_2
         assert hub.total_remote_approaches() == 1
         assert len(hub.merged_remote_events()) == 1
-        assert any("кабинка 4 человек зашёл" in e.message for e in hub.merged_remote_activity_log())
+        assert any("кабинка 4 человек приблизился" in e.message for e in hub.merged_remote_activity_log())
 
         # Host command broadcast reaches edge node on next sync
         hub.queue_command_all("calibrate_zero")
@@ -637,9 +645,11 @@ def test_lan_hub_pin_auth_and_edge_node_sync() -> None:
 
 
 def test_lan_hub_host_ai_frame_processing() -> None:
+    ends = iter((160, 160, 360, 360, 360, 360, 360, 360))
     def fake_yolo(frame_bgr: np.ndarray, conf: float) -> list[Detection]:
         _ = (frame_bgr, conf)
-        return [Detection(track_id=5, x1=220, y1=140, x2=420, y2=360, conf=0.9)]
+        end = next(ends)
+        return [Detection(track_id=5, x1=220, y1=end-110, x2=420, y2=end, conf=0.9)]
 
     hub = LanHubServer(
         host="127.0.0.1",
@@ -670,7 +680,7 @@ def test_lan_hub_host_ai_frame_processing() -> None:
         )
         anon = anonymize_frame(np.full((480, 640, 3), 130, dtype=np.uint8), pixel_width=160)
 
-        for t in (0.0, 1.0, 2.0, 3.0, 4.0, 5.0):
+        for t in (0.0, 0.25, 0.5, 0.75, 2.0, 3.0, 4.0, 5.0):
             ok, cmds, resp = client.send_pixelated_frame(anon, t, 130.0, 30.0, cfg)
             assert ok
             assert cmds == []
@@ -683,7 +693,7 @@ def test_lan_hub_host_ai_frame_processing() -> None:
             for ev in hub.merged_remote_events()
         )
         assert any(
-            "кабинка 5 человек зашёл" in e.message
+            "кабинка 5 человек приблизился" in e.message
             for e in hub.merged_remote_activity_log()
         )
         snap = hub.get_nodes_snapshot()
@@ -732,14 +742,12 @@ def test_camera_shake_compensation_and_full_frame_default() -> None:
     assert res.roi_diff_pct < 3.0
 
 
-def test_distance_estimation_drop_counter_and_repeat_2nd_visit() -> None:
+def test_distance_estimation_and_repeat_2nd_visit() -> None:
     monitor = KoibMonitor(
         MonitorConfig(
             camera_vfov_deg=55.0,
             max_interaction_distance_m=8.0,
             enable_drop_counter=True,
-            drop_motion_threshold=12.0,
-            max_drops_per_visit=1,
             enable_appearance_check=True,
             appearance_repeat_threshold=2,
             flicker_grace_sec=1.5,
@@ -770,11 +778,8 @@ def test_distance_estimation_drop_counter_and_repeat_2nd_visit() -> None:
     # Pulse #2 (> max_drops_per_visit=1 -> triggers multiple-drop anomaly)
     monitor.update(3.2, 640, 480, det_v1, 160.0, 35.0, anon_frame_bgr=frame_pulse1)
 
-    assert monitor.total_drops >= 2
-    assert any(
-        ev.anomaly_type == "Множественное опускание в урну за подход"
-        for ev in monitor.events
-    )
+    # Old hand-motion signals are no longer treated as sheet passages.
+    assert monitor.total_drops == 0
 
     # Person leaves for > flicker_grace_sec + min_visit_gap_sec
     monitor.update(6.0, 640, 480, [], 160.0, 10.0, anon_frame_bgr=frame_a)

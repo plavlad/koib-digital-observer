@@ -39,12 +39,15 @@ st.set_page_config(
 )
 
 
-@st.cache_resource
-def load_yolo_model(slot: str = "cam1") -> YOLO:
-    """Load an independent YOLOv8n instance per camera slot for separate tracker state."""
-    _ = slot
-    model_path = os.environ.get("KOIB_MODEL_PATH", "yolov8n.pt")
-    return YOLO(model_path)
+def load_yolo_model(slot: str = "cam1") -> YOLO | None:
+    """Track independently for each stream AND each Streamlit session."""
+    key = f"_yolo_model_{slot}"
+    if key not in st.session_state:
+        try:
+            st.session_state[key] = YOLO(os.environ.get("KOIB_MODEL_PATH", "yolov8n.pt"))
+        except (OSError, ValueError, RuntimeError):
+            return None
+    return st.session_state[key]
 
 
 def reset_tracker_state(model: YOLO) -> None:
@@ -135,11 +138,12 @@ def _process_single_frame(
     raw_frame: np.ndarray,
     ts_sec: float,
     monitor: KoibMonitor,
-    model: YOLO,
+    model: YOLO | None,
     conf_threshold: float,
     precomputed_detections: list[Detection] | None = None,
     precomputed_anon: np.ndarray | None = None,
     precomputed_health: tuple[float, float] | None = None,
+    precomputed_detector_ok: bool = True,
 ) -> tuple[np.ndarray, dict[int, float], list[Detection]]:
     """Run health check, zero-baseline comparison, RAM anonymization, and YOLO tracking."""
     mean_brightness, std_dev = (
@@ -160,20 +164,28 @@ def _process_single_frame(
     )
 
     h, w = anon_frame.shape[:2]
+    detector_ok = precomputed_detector_ok
     if precomputed_detections is not None:
         detections = precomputed_detections
+    elif model is None:
+        detector_ok = False
+        detections = []
     elif baseline_res.is_calibrating:
         detections = []
     else:
-        results = model.track(
-            anon_frame,
-            persist=True,
-            classes=[0],
-            tracker="bytetrack.yaml",
-            conf=conf_threshold,
-            verbose=False,
+        analysis_frame = anonymize_frame(
+            raw_frame, pixel_width=max(320, monitor.config.pixel_width),
+            silhouette_mode=monitor.config.silhouette_mode,
         )
-        detections = extract_detections(results)
+        try:
+            results = model.track(
+                analysis_frame, persist=True, classes=[0], tracker="bytetrack.yaml",
+                conf=conf_threshold, verbose=False,
+            )
+            detections = extract_detections(results)
+        except Exception:
+            detector_ok = False
+            detections = []
 
     active_dwells = monitor.update(
         timestamp_sec=ts_sec,
@@ -184,6 +196,7 @@ def _process_single_frame(
         std_dev=std_dev,
         baseline_result=baseline_res,
         anon_frame_bgr=anon_frame,
+        person_detector_available=detector_ok,
     )
     annotated_bgr = monitor.draw_overlay(
         anon_frame,
@@ -240,14 +253,14 @@ def render_analytics_panel(
     with metrics_placeholder.container():
         if is_dual_mode and monitor2 is not None and dual_summary is not None:
             m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric("Подходы КОИБ-1", dual_summary.approaches_cam1, border=True)
-            m2.metric("Подходы КОИБ-2", dual_summary.approaches_cam2, border=True)
+            m1.metric("Подтверждённые подходы КОИБ-1", dual_summary.approaches_cam1, border=True)
+            m2.metric("Подтверждённые подходы КОИБ-2", dual_summary.approaches_cam2, border=True)
             m3.metric(
                 "Итого (+сеть)" if remote_nodes else "Итого подходов",
                 dual_summary.combined_approaches + remote_approaches,
                 border=True,
             )
-            m4.metric("Опусканий / Аном.", f"{monitor1.total_drops + monitor2.total_drops} / {len(full_events)}", border=True)
+            m4.metric("Проходов листа (оценка) / Событий", f"{monitor1.slot_readout} / {len(full_events)}", border=True)
             m5.metric(
                 "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
             )
@@ -264,7 +277,7 @@ def render_analytics_panel(
                 monitor1.total_approaches + remote_approaches,
                 border=True,
             )
-            m2.metric("Опусканий в урну", monitor1.total_drops, border=True)
+            m2.metric("Проходов листа (оценка)", monitor1.slot_readout, border=True)
             dist_txt = (
                 f"~{monitor1.last_nearest_distance_m:.1f} м"
                 if monitor1.last_nearest_distance_m is not None
@@ -275,6 +288,7 @@ def render_analytics_panel(
             m5.metric(
                 "Расчётная явка", f"{reconciliation.expected_voters:.1f}", border=True
             )
+            st.caption(f"Подтверждённые уходы: {monitor1.confirmed_departures}")
             st.caption(
                 f"Калибровка «ноль»: **{_baseline_status_text(monitor1)}** · "
                 f"Силуэтов в ОЗУ (TTL {monitor1.config.appearance_ttl_min} мин): "
@@ -282,6 +296,11 @@ def render_analytics_panel(
             )
 
     with status_placeholder.container():
+        for m in ([monitor1, monitor2] if is_dual_mode and monitor2 is not None else [monitor1]):
+            if not m.person_detector_available:
+                st.warning(f"{m.config.camera_name}: детектор людей недоступен. Изменения фона не считаются подходами.")
+            if m.config.enable_drop_counter:
+                st.caption(f"{m.config.camera_name}: оценка прохода листа — {m.slot_status}.")
         if is_dual_mode and dual_summary is not None:
             if dual_summary.link_status_level == "critical":
                 st.error(
@@ -579,14 +598,13 @@ def main() -> None:
                             hub_yolo_model = load_yolo_model("hub")
 
                             def _hub_detect(frame_bgr: np.ndarray, conf: float) -> list[Detection]:
-                                res = hub_yolo_model.track(
+                                res = hub_yolo_model.predict(
                                     frame_bgr,
-                                    persist=False,
                                     classes=[0],
                                     conf=conf,
                                     verbose=False,
                                 )
-                                # Assign stable synthetic ID 1 if track ID is unavailable on single-frame hub call
+                                # The hub, not the model or box index, associates nodes independently.
                                 if not res or res[0].boxes is None or len(res[0].boxes) == 0:
                                     return []
                                 boxes = res[0].boxes
@@ -596,21 +614,16 @@ def main() -> None:
                                     if boxes.conf is not None
                                     else [1.0] * len(xyxy_list)
                                 )
-                                tids = (
-                                    boxes.id.int().cpu().tolist()
-                                    if boxes.id is not None
-                                    else list(range(1, len(xyxy_list) + 1))
-                                )
                                 return [
                                     Detection(
-                                        track_id=int(tid),
+                                        track_id=-1,  # unassociated detection
                                         x1=int(round(x1)),
                                         y1=int(round(y1)),
                                         x2=int(round(x2)),
                                         y2=int(round(y2)),
                                         conf=float(c),
                                     )
-                                    for (x1, y1, x2, y2), tid, c in zip(xyxy_list, tids, confs)
+                                    for (x1, y1, x2, y2), c in zip(xyxy_list, confs)
                                 ]
 
                             new_hub = LanHubServer(
@@ -618,7 +631,8 @@ def main() -> None:
                                 port=hub_port,
                                 pin=hub_pin,
                                 host_name=socket.gethostname()[:24] or "ХОСТ-КОИБ",
-                                yolo_detector=_hub_detect if host_run_yolo else None,
+                                yolo_detector=_hub_detect if host_run_yolo and hub_yolo_model is not None else None,
+                                associate_node_boxes=True,
                             )
                             new_hub.start()
                             st.session_state["lan_hub"] = new_hub
@@ -901,26 +915,21 @@ def main() -> None:
                 max_value=15.0,
                 value=8.0,
                 step=0.5,
-                help="Объекты дальше этого расстояния от камеры считаются проходящим фоном и не засчитываются как подход к КОИБ.",
+                help="Ограничивает оценку задержки. Подходы считаются по пересечению двух линий, а не по оценке метров.",
             )
-            enable_drop_counter = st.toggle(
-                "Оценка количества опусканий в урну",
-                value=True,
-            )
-            drop_motion_threshold = st.slider(
-                "Чувствительность импульса опускания",
-                min_value=6,
-                max_value=35,
-                value=14,
-                step=1,
-            )
-            max_drops_per_visit = st.slider(
-                "Норма опусканий за 1 подход (аномалия если >)",
-                min_value=1,
-                max_value=6,
-                value=2,
-                step=1,
-            )
+            near_side = st.selectbox("Ближняя сторона зоны движения", ("Снизу", "Сверху"),
+                                     help="Камера закреплена. Ноги должны последовательно пересечь две линии зоны.")
+            enable_drop_counter = st.toggle("Оценка прохода листа через щель (эксперимент)", value=False,
+                                            help="Поддерживает один видимый светлый лист. Настраивайте на чистой пустой щели; текст листа и отметки не должны попадать в кадр.")
+            sx, sy, sw, sh, slot_direction = 35, 40, 30, 20, "Вниз"
+            if enable_drop_counter:
+                st.caption("Камера 1: поместите щель на среднюю линию рамки. После настройки калибруйте на пустой сцене.")
+                l, r = st.columns(2)
+                sx = l.slider("Щель, X (%)", 0, 90, 35)
+                sy = r.slider("Щель, Y (%)", 0, 90, 40)
+                sw = l.slider("Щель, ширина (%)", 5, 100-sx, min(30, 100-sx))
+                sh = r.slider("Щель, высота (%)", 5, 100-sy, min(20, 100-sy))
+                slot_direction = st.selectbox("Проход листа в кадре", ("Вниз", "Вверх"))
 
         with st.expander(
             "Сверка явки (протокол КОИБ)", expanded=True, icon=":material/fact_check:"
@@ -962,9 +971,7 @@ def main() -> None:
         appearance_similarity_threshold=float(appearance_similarity_threshold),
         camera_vfov_deg=float(camera_vfov_deg),
         max_interaction_distance_m=float(max_interaction_distance_m),
-        enable_drop_counter=bool(enable_drop_counter),
-        drop_motion_threshold=float(drop_motion_threshold),
-        max_drops_per_visit=int(max_drops_per_visit),
+        near_side_bottom=near_side == "Снизу",
     )
 
     cfg1 = MonitorConfig(
@@ -973,6 +980,9 @@ def main() -> None:
         roi_w_pct=float(roi1_w),
         roi_h_pct=float(roi1_h),
         camera_name="КОИБ-1",
+        enable_drop_counter=bool(enable_drop_counter),
+        slot_roi_pct=(sx, sy, sw, sh),
+        slot_inward_down=slot_direction == "Вниз",
         booth_label=booth1_label,
         use_wall_clock_for_log=(src1_mode == "Веб-камера"),
         **common_kwargs,
@@ -1017,12 +1027,15 @@ def main() -> None:
         ):
             st.session_state["camera_error"] = None
             st.session_state["running"] = True
+            monitor1.restart_tracking()
+            if is_dual_mode:
+                monitor2.restart_tracking()
             reset_tracker_state(model1)
             if model2 is not None:
                 reset_tracker_state(model2)
-            if auto_calibrate and not monitor1.calibrator.is_calibrated:
+            if auto_calibrate:
                 monitor1.start_calibration()
-            if is_dual_mode and auto_calibrate and not monitor2.calibrator.is_calibrated:
+            if is_dual_mode and auto_calibrate:
                 monitor2.start_calibration()
         if st.button("Остановить", icon=":material/stop:"):
             st.session_state["running"] = False
@@ -1146,6 +1159,7 @@ def main() -> None:
                 observed_approaches=observed,
                 protocol_ballots=protocol_ballots,
                 ballots_per_voter=ballots_per_voter,
+                observation_complete=monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete),
             )
             summary = {
                 "source_name": st.session_state["source_label"],
@@ -1159,7 +1173,7 @@ def main() -> None:
                     f"КОИБ-2: {_baseline_status_text(monitor2)}"
                 ),
                 "approaches": observed,
-                "total_drops": monitor1.total_drops + monitor2.total_drops,
+                "total_drops": monitor1.slot_readout,
                 "approaches_cam1": dual_sum.approaches_cam1,
                 "approaches_cam2": dual_sum.approaches_cam2,
                 "link_status": dual_sum.link_status_label,
@@ -1175,13 +1189,14 @@ def main() -> None:
             observed_approaches=observed,
             protocol_ballots=protocol_ballots,
             ballots_per_voter=ballots_per_voter,
+            observation_complete=monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete),
         )
         summary = {
             "source_name": st.session_state["source_label"],
             "camera_mode": "1 камера (КОИБ-1)" + (" + Хост LAN" if remote_app else ""),
             "calibration_status": _baseline_status_text(monitor1),
             "approaches": observed,
-            "total_drops": monitor1.total_drops,
+            "total_drops": monitor1.slot_readout,
             "protocol_ballots": protocol_ballots,
             "ballots_per_voter": ballots_per_voter,
             "last_timecode": last_tc,
@@ -1422,6 +1437,7 @@ def main() -> None:
                     model2 or model1,
                     conf_threshold,
                     precomputed_detections=shared_dets,
+                    precomputed_detector_ok=monitor1.person_detector_available,
                     precomputed_anon=shared_anon,
                     precomputed_health=shared_health,
                 )
@@ -1502,6 +1518,7 @@ def main() -> None:
                     observed_approaches=observed_now,
                     protocol_ballots=protocol_ballots,
                     ballots_per_voter=ballots_per_voter,
+                    observation_complete=monitor1.observation_complete and (not is_dual_mode or monitor2.observation_complete),
                 )
                 render_analytics_panel(
                     metrics_placeholder,

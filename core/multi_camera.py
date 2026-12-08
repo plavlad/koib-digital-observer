@@ -98,10 +98,10 @@ class DualKoibCoordinator:
                 ev = AnomalyEvent(
                     timecode=format_timecode(self._both_occluded_start_ts),
                     timestamp_sec=self._both_occluded_start_ts,
-                    anomaly_type="Синхронное перекрытие обеих камер КОИБ",
+                    anomaly_type="Одновременно ненадёжный обзор обеих камер КОИБ",
                     object_id="КАМЕРЫ 1+2",
                     duration_sec=round(dur, 1),
-                    details="Обе камеры одновременно потеряли обзор зоны КОИБ.",
+                    details="Качество обеих зон наблюдения недостаточно; причина не установлена.",
                     camera_name="СВЯЗКА КОИБ-1+2",
                 )
                 self.events.append(ev)
@@ -175,7 +175,7 @@ class DualKoibCoordinator:
 
             if both_occluded:
                 status_level = "critical"
-                status_label = "Критично: синхронное перекрытие обеих камер"
+                status_label = "Проверьте обзор обеих камер"
             elif self._mismatch_event is not None or has_count_mismatch:
                 status_level = "warning"
                 status_label = (
@@ -228,7 +228,7 @@ class DualKoibCoordinator:
 
         if both_occluded:
             status_level = "critical"
-            status_label = "Критично: синхронное перекрытие обеих камер"
+            status_label = "Проверьте обзор обеих камер"
         elif has_imbalance:
             status_level = "warning"
             status_label = f"Предупреждение: дисбаланс нагрузки (КОИБ-1={a1}, КОИБ-2={a2})"

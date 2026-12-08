@@ -23,6 +23,7 @@ from core.monitor import (
     format_log_time,
     format_timecode,
 )
+from core.vision_events import NodeBoxTracks
 from core.privacy import compute_frame_health
 
 
@@ -62,6 +63,7 @@ class RemoteNodeState:
     events: list[AnomalyEvent] = field(default_factory=list)
     activity_log: list[ActivityLogEntry] = field(default_factory=list)
     monitor: KoibMonitor | None = None
+    box_tracks: NodeBoxTracks = field(default_factory=NodeBoxTracks)
     pending_commands: list[str] = field(default_factory=list)
     _seen_event_keys: set[tuple[str, str, str, str]] = field(default_factory=set)
     _seen_log_keys: set[tuple[float, str]] = field(default_factory=set)
@@ -77,11 +79,13 @@ class LanHubServer:
         pin: str = "1234",
         host_name: str = "ХОСТ-КОИБ",
         yolo_detector: Callable[[np.ndarray, float], list[Detection]] | None = None,
+        associate_node_boxes: bool = False,
     ) -> None:
         self.host = host
         self.port = int(port)
         self.pin = str(pin or "").strip()
         self.host_name = host_name
+        self._associate_node_boxes = associate_node_boxes
         self._yolo_detector = yolo_detector
 
         self._lock = threading.Lock()
@@ -380,8 +384,7 @@ class LanHubServer:
                     stabilize_camera_shake=bool(payload.get("stabilize_camera_shake", True)),
                     camera_vfov_deg=float(payload.get("camera_vfov_deg", 55.0)),
                     max_interaction_distance_m=float(payload.get("max_interaction_distance_m", 8.0)),
-                    enable_drop_counter=bool(payload.get("enable_drop_counter", True)),
-                    max_drops_per_visit=int(payload.get("max_drops_per_visit", 2)),
+                    near_side_bottom=bool(payload.get("near_side_bottom", True)),
                 )
                 node.monitor = KoibMonitor(config=cfg)
                 if bool(payload.get("auto_calibrate_on_start", True)):
@@ -402,6 +405,7 @@ class LanHubServer:
                 node.monitor.config.dwell_threshold_sec = float(
                     payload.get("dwell_threshold_sec", node.monitor.config.dwell_threshold_sec)
                 )
+                node.monitor.config.near_side_bottom = bool(payload.get("near_side_bottom", node.monitor.config.near_side_bottom))
                 node.monitor.config.camera_name = node_name
                 node.monitor.config.booth_label = booth_label
                 node.monitor.sync_calibrator_config()
@@ -413,12 +417,19 @@ class LanHubServer:
         baseline_res = monitor.evaluate_baseline(work_bgr, ts_sec)
 
         detections: list[Detection] = []
-        if yolo_cb is not None and not baseline_res.is_calibrating:
-            with self._yolo_lock:
-                detections = yolo_cb(work_bgr, conf_thresh)
+        detector_ok = yolo_cb is not None
+        if detector_ok and not baseline_res.is_calibrating:
+            try:
+                with self._yolo_lock:
+                    detections = yolo_cb(work_bgr, conf_thresh)
+            except Exception:
+                detector_ok = False
+                detections = []
 
         with self._lock:
             h, w = work_bgr.shape[:2]
+            if self._associate_node_boxes:
+                detections = node.box_tracks.update(ts_sec, detections)
             active_dwells = monitor.update(
                 timestamp_sec=ts_sec,
                 frame_w=w,
@@ -428,6 +439,7 @@ class LanHubServer:
                 std_dev=std_d,
                 baseline_result=baseline_res,
                 anon_frame_bgr=work_bgr,
+                person_detector_available=detector_ok,
             )
             annotated_bgr = monitor.draw_overlay(
                 work_bgr,
@@ -500,12 +512,12 @@ class LanHubServer:
                 if self._sync_occlusion_start_ts is None:
                     self._sync_occlusion_start_ts = timestamp_sec
                 dur = max(0.0, timestamp_sec - self._sync_occlusion_start_ts)
-                details = f"Одновременно перекрыты узлы: {', '.join(occluded_names)}"
+                details = f"Ненадёжное изображение на узлах: {', '.join(occluded_names)}"
                 if self._sync_occlusion_event is None:
                     ev = AnomalyEvent(
                         timecode=format_timecode(self._sync_occlusion_start_ts),
                         timestamp_sec=self._sync_occlusion_start_ts,
-                        anomaly_type="Синхронное перекрытие нескольких узлов сети",
+                        anomaly_type="Ненадёжное изображение нескольких узлов сети",
                         object_id="КЛАСТЕР",
                         duration_sec=round(dur, 1),
                         details=details,
